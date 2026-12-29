@@ -52,8 +52,8 @@ namespace MoSimLib
             }
 
             return mask != null
-                ? Physics.OverlapBox(Center, Bounds, Rotation, mask.Value)
-                : Physics.OverlapBox(Center, Bounds, Rotation);
+                ? PhysicsOverlap.Box(Center, Bounds, Rotation, mask.Value)
+                : PhysicsOverlap.Box(Center, Bounds, Rotation);
         }
 
         /// <summary>
@@ -72,8 +72,8 @@ namespace MoSimLib
             }
 
             return mask != null
-                ? Physics.OverlapBoxNonAlloc(Center, Bounds, colliders, Rotation, mask.Value)
-                : Physics.OverlapBoxNonAlloc(Center, Bounds, colliders, Rotation);
+                ? PhysicsOverlap.Box(Center, Bounds, colliders, Rotation, mask.Value)
+                : PhysicsOverlap.Box(Center, Bounds, colliders, Rotation);
         }
 
         /// <summary>

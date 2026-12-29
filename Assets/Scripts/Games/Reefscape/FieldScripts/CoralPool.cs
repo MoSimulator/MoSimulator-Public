@@ -270,7 +270,11 @@ namespace Games.Reefscape.FieldScripts
                 }
             }
 
-            Debug.Log($"[CoralPool] Reclaimed {reclaimed} coral in {watch.Elapsed.TotalMilliseconds:F1} ms.");
+            // Every match reset reclaims, so only a slow one is worth a line.
+            if (watch.Elapsed.TotalMilliseconds >= 10)
+            {
+                Debug.Log($"[CoralPool] Reclaimed {reclaimed} coral in {watch.Elapsed.TotalMilliseconds:F1} ms.");
+            }
         }
 
         private void Reclaim(AlliancePool pool, PooledCoral coral)

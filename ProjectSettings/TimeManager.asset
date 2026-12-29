@@ -8,6 +8,6 @@ TimeManager:
     m_Rate:
       m_Denominator: 1
       m_Numerator: 141120000
-  Maximum Allowed Timestep: 1
+  Maximum Allowed Timestep: 0.5
   m_TimeScale: 1
   Maximum Particle Timestep: 1

@@ -1,5 +1,6 @@
 ﻿using System.Collections.Generic;
 using System.Linq;
+using MoSimLib;
 using RobotFramework.Components;
 using UnityEditor;
 using UnityEditor.SceneManagement;
@@ -108,6 +109,12 @@ namespace Editor
             if (e.type == EventType.Repaint)
             {
                 DrawOutlines(sceneView.camera);
+                return;
+            }
+
+            if (AnimationPathEditor.SceneEditingSource)
+            {
+                _pressed = false;
                 return;
             }
 
@@ -279,10 +286,9 @@ namespace Editor
 
             PrefabStage stage = PrefabStageUtility.GetCurrentPrefabStage();
 
-            int count = stage == null
-                ? Physics.RaycastNonAlloc(ray, HitBuffer, Mathf.Infinity, ~0, QueryTriggerInteraction.Ignore)
-                : stage.scene.GetPhysicsScene().Raycast(ray.origin, ray.direction, HitBuffer, Mathf.Infinity, ~0,
-                    QueryTriggerInteraction.Ignore);
+            var physics = stage == null ? Physics.defaultPhysicsScene : stage.scene.GetPhysicsScene();
+            int count = PhysicsCast.RayHits(physics, ray.origin, ray.direction, Mathf.Infinity, ~0,
+                QueryTriggerInteraction.Ignore, HitBuffer);
 
             // A non-alloc raycast returns its hits unsorted, and the hidden ones are dropped rather than
             // being allowed to block the ray, so the nearest survivor is found by scanning them all.
@@ -304,7 +310,7 @@ namespace Editor
             // colliders are tested one by one as a fallback.
             var nearest = Colliders()
                 .Where(c => c != null && c.enabled && !c.isTrigger && Visible(c.gameObject))
-                .Select(c => c.Raycast(ray, out RaycastHit direct, Mathf.Infinity)
+                .Select(c => PhysicsCast.Ray(c, ray, Mathf.Infinity, out RaycastHit direct)
                     ? (Collider: c, Distance: direct.distance)
                     : (Collider: null, Distance: float.MaxValue))
                 .Where(candidate => candidate.Collider != null)

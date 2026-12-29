@@ -1,4 +1,6 @@
+using System;
 using System.Collections.Generic;
+using System.Linq;
 using MoSimLib;
 using RobotFramework.Controllers.GamePieceSystem;
 using RobotFramework.GamePieceSystem;
@@ -17,16 +19,9 @@ namespace RobotFramework.Components
     public abstract class GamePieceIntake<TPiece, TData> : MonoBehaviour
         where TPiece : GamePiece<TData> where TData : IGamePieceData
     {
-        private BoxCollider _intake;
-
         [SerializeField]
         [Tooltip("Array of BoxColliders defining intake regions.")]
         private BoxCollider[] intakeCollider;
-
-        [FormerlySerializedAs("_gamePieces")]
-        [SerializeField]
-        [Tooltip("Parent GameObject containing game piece instances.")]
-        private GameObject gamePieces;
 
         [FormerlySerializedAs("_hasGamePiece")]
         [Tooltip("Whether this intake currently holds a game piece.")]
@@ -104,22 +99,28 @@ namespace RobotFramework.Components
         [SerializeField]
         [Tooltip("Transform target for piece delivery.")]
         private Transform target;
-        
-        private int _results;
-        
+
         [Tooltip("Whether the game piece is secured (no longer needs containment).")]
         public bool securedGamePiece;
-        
-        private Vector3[] _halfExtents;
 
+        private Vector3[] _halfExtents;
         private Color _gizmoColor = Color.magenta;
-        
-        private List<Collider> colliders = new List<Collider>();
-        
+        private int _possessionVersion;
+
+        internal Func<GamePieceController<TPiece, TData>, Transform, (Vector3? Position, Transform Frame)>
+            ResolveIntakePosition { get; set; }
+
+        internal Transform ReservedTarget { get; private set; }
+        internal Vector3 ReservedOffset { get; private set; }
+
+        internal bool HasCurrentPiece => hasGamePiece && GamePieceController &&
+                                         GamePieceController.gameObject.activeInHierarchy &&
+                                         GamePieceController.PossessionVersion == _possessionVersion;
+        internal bool HasSecuredPiece => securedGamePiece && HasCurrentPiece;
+
         private void Start()
         {
             requestIntake = false;
-            gamePieces = null;
             hasGamePiece = false;
             
             _halfExtents = new Vector3[intakeCollider.Length];
@@ -143,8 +144,8 @@ namespace RobotFramework.Components
             hasGamePiece = false;
             GamePiece = null;
             GamePieceController = null;
-            gamePieces = null;
             securedGamePiece = false;
+            ReservedTarget = null;
         }
 
         public MoSimResult<MoSimLib.Void> ChangeTarget(Transform newTarget)
@@ -157,6 +158,7 @@ namespace RobotFramework.Components
         private void ChangeTargetV1(Transform newTarget)
         {
             target = newTarget;
+            ReservedTarget = null;
         }
 
         public MoSimResult<MoSimLib.Void> setForce(float Force)
@@ -173,85 +175,78 @@ namespace RobotFramework.Components
 
         private void FixedUpdate()
         {
-            if (requestIntake && gamePieces != null && !hasGamePiece)
+            if (HasSecuredPiece) return;
+            if (!requestIntake)
             {
-                GamePiece = gamePieces;
-                GamePieceController = gamePieces.GetComponent<GamePieceController<TPiece, TData>>();
-                if (GamePieceController != null && GamePieceController.PieceName == pieceName)
-                {
-                    _results = 0;
-                    var result = GamePieceController.MoveBreakable(target, intakeSpeed, intakeForce, maxDistance,
-                        accuracy, roationForce, maxRotationSpeed, useRotaion, smoothHandoff, usePlanarTolerancing,
-                        boxExtents, lockXAxis, lockYAxis, lockZAxis);
-                    hasGamePiece = true;
-                    GamePiece = gamePieces;
-                    if (result == 1)
-                    {
-                        securedGamePiece = true;
-                    }
-                }
+                if (hasGamePiece) RemovePieceV1();
+                return;
             }
-            else
+            if (!target) return;
+
+            var current = HasCurrentPiece ? GamePieceController : null;
+            if (current && TryIntake(current)) return;
+            if (hasGamePiece)
             {
-                if (hasGamePiece && !requestIntake)
-                {
-                    hasGamePiece = false;
-                    GamePiece = null;
-                    GamePieceController = null;
-                    gamePieces = null;
-                }
-
-                if (hasGamePiece && GamePieceController != null && _results != 1)
-                {
-                    _results = GamePieceController.MoveBreakable(target, intakeSpeed, intakeForce, maxDistance, accuracy,
-                        roationForce, maxRotationSpeed, useRotaion, smoothHandoff, usePlanarTolerancing, boxExtents,
-                        lockXAxis, lockYAxis, lockZAxis);
-                    if (Mathf.Approximately(_results, -1))
-                    {
-                        hasGamePiece = false;
-                        GamePiece = null;
-                        GamePieceController = null;
-                        gamePieces = null;
-                    }
-
-                    if (_results == 1)
-                    {
-                        securedGamePiece = true;
-                    }
-                }
+                RemovePieceV1();
+                requestIntake = true;
             }
 
-            if (gamePieces || !requestIntake) return;
-            var mask = LayerMask.GetMask(pieceName);
-            
-            colliders.Clear();
-
-            for (int i = 0; i < intakeCollider.Length; i++)
+            foreach (var piece in DetectPieces())
             {
-                var coll = Physics.OverlapBox(intakeCollider[i].transform.position, _halfExtents[i],
-                    transform.rotation, mask);
-                foreach (var col in coll)
-                {
-                    if (!colliders.Contains(col))
-                    {
-                        colliders.Add(col);
-                    }
-                }
-            }
-
-            foreach (Collider coll in colliders)
-            {
-                if (coll.CompareTag("Untagged")) continue;
-                var objectThing = coll.gameObject;
-                if (!objectThing.TryGetComponent(out GamePieceController<TPiece, TData> controller)) continue;
-                // if (controller.gamePieceType != intakeType) continue; TODO: Fix this
-                if (gamePieces) continue;
-                gamePieces = objectThing;
-                break;
+                if (piece != current && TryIntake(piece, detected: true)) return;
             }
         }
 
-        //gizmo stuff
+        private IEnumerable<GamePieceController<TPiece, TData>> DetectPieces()
+        {
+            int layer = LayerMask.NameToLayer(pieceName);
+            if (layer < 0) yield break;
+            int mask = 1 << layer;
+            var rotation = transform.rotation;
+
+            for (int i = 0; i < intakeCollider.Length; i++)
+            {
+                var hits = PhysicsOverlap.Box(intakeCollider[i].transform.position, _halfExtents[i], rotation, mask);
+                foreach (var hit in hits)
+                {
+                    if (hit.CompareTag("Untagged")) continue;
+                    if (hit.TryGetComponent<GamePieceController<TPiece, TData>>(out var piece)) yield return piece;
+                }
+            }
+        }
+
+        private bool TryIntake(GamePieceController<TPiece, TData> piece, bool detected = false)
+        {
+            if (piece.PieceName != pieceName || MovePiece(piece) is not { } result) return false;
+            // Only a piece that is out of range and has also left the intake volumes is dropped.
+            if (result < 0 && !detected && !DetectPieces().Contains(piece)) return false;
+
+            GamePiece = piece.gameObject;
+            GamePieceController = piece;
+            _possessionVersion = piece.PossessionVersion;
+            hasGamePiece = true;
+            securedGamePiece = result == 1;
+            return true;
+        }
+
+        /// <summary>Pulls the piece toward the target. Null when the robot has no room for it.</summary>
+        private int? MovePiece(GamePieceController<TPiece, TData> piece)
+        {
+            if (ResolveIntakePosition == null)
+                return piece.MoveBreakable(target, intakeSpeed, intakeForce, maxDistance, accuracy,
+                    roationForce, maxRotationSpeed, useRotaion, smoothHandoff, usePlanarTolerancing,
+                    boxExtents, lockXAxis, lockYAxis, lockZAxis).Value;
+
+            var (position, frame) = ResolveIntakePosition(piece, target);
+            if (!position.HasValue) return null;
+
+            ReservedTarget = target;
+            ReservedOffset = target.InverseTransformPoint(position.Value);
+            return piece.MoveBreakableV1(target, intakeSpeed, intakeForce, maxDistance, accuracy,
+                roationForce, maxRotationSpeed, useRotaion, smoothHandoff, usePlanarTolerancing,
+                boxExtents, lockXAxis, lockYAxis, lockZAxis, position, frame);
+        }
+
         private void OnDrawGizmos()
         {
             DrawAABBGizmo();
@@ -297,13 +292,13 @@ namespace RobotFramework.Components
 
                 // Reset color for wireframe
                 Gizmos.color = _gizmoColor;
-                Gizmos.DrawWireSphere(target.position, accuracy * 0.0254f);
+                Gizmos.DrawWireSphere(target.position, accuracy * GamePieceRegion.InchesToMeters);
             }
         }
 
         private void DrawWireCubeWithDepth(Vector3 center, Vector3 size)
         {
-            size *= 0.0254f;
+            size *= GamePieceRegion.InchesToMeters;
             Vector3 halfSize = size * 0.5f;
 
             // Define the 8 corners of the cube in local space

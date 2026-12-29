@@ -11,9 +11,9 @@ namespace Games.Rebuilt.GamePieceSystem
         [SerializeField] private bool VelocityDirectionDebug = false;
 
         [Header("Fuel Compression")]
-        [SerializeField, Range(0f, 0.05f)]
-        [Tooltip("Maximum overlap in meters beneath the robot's chassis/bumper height. Hopper contacts stay rigid. Set to zero to disable. Does not change wheel raycasts.")]
-        private float fuelCompressionDepth = 0.05f;
+        [SerializeField, Range(0f, RebuiltFuelContactModifier.MaximumDepth)]
+        [Tooltip("Overlap allowance in meters for one fuel beneath a robot. It decreases evenly to 0.05 m at eight fuel under the same robot. Values below 0.05 m stay fixed. Set to zero to disable.")]
+        private float fuelCompressionDepth = RebuiltFuelContactModifier.MaximumDepth;
         [SerializeField, Range(0f, 0.95f)]
         [Tooltip("Upward contact-normal alignment where compression starts. Fades smoothly to full compression at the top.")]
         private float fuelCompressionStartDot = 0.25f;

@@ -139,7 +139,7 @@ PlayerSettings:
   vulkanEnableLateAcquireNextImage: 0
   vulkanEnableCommandBufferRecycling: 1
   loadStoreDebugModeEnabled: 0
-  bundleVersion: 26.6.0
+  bundleVersion: 26.6.3
   preloadedAssets:
   - {fileID: 11400000, guid: b8f8c289c4347bf43a0bfa0d88516780, type: 2}
   metroInputSource: 0

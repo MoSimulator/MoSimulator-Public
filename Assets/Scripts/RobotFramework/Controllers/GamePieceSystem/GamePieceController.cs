@@ -29,6 +29,13 @@ namespace RobotFramework.Controllers.GamePieceSystem
         private float _startingAngularDrag;
         private bool _moving;
         private bool _isControlled;
+
+        // Where in the holding target the piece came to rest. Zero for a point with no allowed
+        // region, which is the exact target and the behaviour every existing mod has.
+        private Vector3 _holdOffset;
+        private Transform _animationFrame;
+        private Transform _poseParent;
+        private Pose _localPose;
         private RobotBase _ignoredRobot;
         private Collider[] _ignoredRobotColliders = Array.Empty<Collider>();
 
@@ -37,6 +44,31 @@ namespace RobotFramework.Controllers.GamePieceSystem
         private Transform _colliderParent;
         private Vector3 _startPosition;
         private Quaternion _startRotation;
+
+        internal float ClearanceRadius { get; private set; }
+        internal int PossessionVersion { get; private set; }
+
+        // Physics writes a child Rigidbody's world pose back after its parent moves. Keep the
+        // last accepted pose in the actual parent (the mechanism or the shared robot frame).
+        internal Vector3 AnimationPosition =>
+            _poseParent ? _poseParent.TransformPoint(_localPose.position) : transform.position;
+
+        private void CaptureLocalPose()
+        {
+            _poseParent = transform.parent;
+            transform.GetLocalPositionAndRotation(out _localPose.position, out _localPose.rotation);
+        }
+
+        private void RestoreLocalPose()
+        {
+            if (_poseParent) transform.SetLocalPositionAndRotation(_localPose.position, _localPose.rotation);
+        }
+
+        internal void SetPreloadOffset(Vector3 offset)
+        {
+            _holdOffset = offset;
+            CaptureLocalPose();
+        }
 
         private void Awake()
         {
@@ -55,7 +87,10 @@ namespace RobotFramework.Controllers.GamePieceSystem
             
             for (var i = 0; i < _colliderParent.transform.childCount; i++)
             {
-                _colliders[i] = _colliderParent.transform.GetChild(i).GetComponent<Collider>();
+                var collider = _colliderParent.GetChild(i).GetComponent<Collider>();
+                _colliders[i] = collider;
+                if (!collider || collider.isTrigger) continue;
+                ClearanceRadius = Mathf.Max(ClearanceRadius, GetReach(collider, transform.position));
             }
 
             if (!GamePiece.rigidbody)
@@ -77,6 +112,24 @@ namespace RobotFramework.Controllers.GamePieceSystem
             {
                 Debug.LogError("GamePieceController: Rigidbody is null on " + gameObject.name);
             }
+        }
+
+        // Distance from the origin to the farthest point of a collider. Exact for spheres and boxes at any rotation.
+        private static float GetReach(Collider collider, Vector3 origin)
+        {
+            var bounds = collider.bounds;
+            var offset = bounds.center - origin;
+            if (collider is SphereCollider) return offset.magnitude + bounds.extents.x;
+
+            var extents = bounds.extents;
+            if (collider is BoxCollider box)
+            {
+                offset = Quaternion.Inverse(box.transform.rotation) * offset;
+                extents = Abs(Vector3.Scale(box.size, box.transform.lossyScale)) * 0.5f;
+            }
+            return (Abs(offset) + extents).magnitude;
+
+            static Vector3 Abs(Vector3 v) => new(Mathf.Abs(v.x), Mathf.Abs(v.y), Mathf.Abs(v.z));
         }
 
         private void LateUpdate()
@@ -103,6 +156,8 @@ namespace RobotFramework.Controllers.GamePieceSystem
             if (!GamePiece.gameObject)
                 GamePiece.gameObject = gameObject;
 
+            // Render against the parent's final pose, even while moving between waypoints.
+            RestoreLocalPose();
             if (GamePiece.owner.layer == LayerMask.NameToLayer("Robot") && !_moving)
             {
                 Controlled();
@@ -123,6 +178,9 @@ namespace RobotFramework.Controllers.GamePieceSystem
         /// </summary>
         public bool ReturnToPool()
         {
+            PossessionVersion++;
+            _poseParent = null;
+            _animationFrame = null;
             StopAllCoroutines();
 
             // _colliders is only assigned in Start, so a null one means this piece has never been
@@ -185,6 +243,7 @@ namespace RobotFramework.Controllers.GamePieceSystem
             IsScored = false;
             _isControlled = false;
             _moving = false;
+            _holdOffset = Vector3.zero;
 
             if (GamePiece != null)
             {
@@ -207,25 +266,28 @@ namespace RobotFramework.Controllers.GamePieceSystem
                 lockYAxis, lockZAxis));
         }
 
-        private int MoveBreakableV1(Transform target, float intakeSpeed, float intakeForce, float maxDistance,
+        internal int MoveBreakableV1(Transform target, float intakeSpeed, float intakeForce, float maxDistance,
             float accuracy, float rotationForce, float maxRotationSpeed, bool useRotation, bool smoothHandoff,
-            bool planarTolerance, Vector3 boxExtents, bool lockXAxis, bool lockYAxis, bool lockZAxis)
+            bool planarTolerance, Vector3 boxExtents, bool lockXAxis, bool lockYAxis, bool lockZAxis, Vector3? position = null, Transform animationFrame = null)
         {
             if (!_gamePieceWorld) return 0;
-            _moving = true;
-            int result = PieceController.MoveToBreakable(
+            int result = PieceController.MoveToBreakableV1(
                 GamePiece, target, intakeSpeed, intakeForce, maxDistance, accuracy,
                 rotationForce, maxRotationSpeed, useRotation, planarTolerance, boxExtents,
-                lockXAxis, lockYAxis, lockZAxis, out var distance, out var distanceMagnitude);
+                lockXAxis, lockYAxis, lockZAxis, out var distance, out var distanceMagnitude, position);
 
             Distance = distance;
             DistanceMagnitude = distanceMagnitude;
 
-            GamePiece.owner = Mathf.Approximately(result, 1) ? target.gameObject : GamePiece.owner;
+            if (result == 0) _moving = true;
             if (result == 1)
             {
+                PossessionVersion++;
+                GamePiece.owner = target.gameObject;
                 _moving = smoothHandoff;
+                _holdOffset = position.HasValue ? target.InverseTransformPoint(position.Value) : Vector3.zero;
                 Controlled(smoothHandoff);
+                HoldInAnimationFrame(animationFrame);
             }
 
             return result;
@@ -234,15 +296,31 @@ namespace RobotFramework.Controllers.GamePieceSystem
         public MoSimResult<int> Move(Transform target, float moveSpeed, float angularSpeed, bool smoothHandoff)
         {
             var version = MoSim.ActiveVersion;
-            return MoSimResult<int>.Success(MoveV1(target, moveSpeed, angularSpeed, smoothHandoff));
+            return MoSimResult<int>.Success(MoveV1(target, moveSpeed, angularSpeed, smoothHandoff,
+                GamePieceRegion.None));
         }
 
-        private int MoveV1(Transform target, float moveSpeed, float angularSpeed, bool smoothHandoff)
+        /// <summary>
+        /// Moves to the nearest spot <paramref name="allowedRegion"/> permits around the target. An
+        /// unset region is the exact target, which is what the overload without one passes.
+        /// </summary>
+        public MoSimResult<int> Move(Transform target, float moveSpeed, float angularSpeed, bool smoothHandoff,
+            GamePieceRegion allowedRegion)
+        {
+            var version = MoSim.ActiveVersion;
+            return MoSimResult<int>.Success(MoveV1(target, moveSpeed, angularSpeed, smoothHandoff, allowedRegion));
+        }
+
+        private int MoveV1(Transform target, float moveSpeed, float angularSpeed, bool smoothHandoff,
+            GamePieceRegion allowedRegion)
         {
             if (!_gamePieceWorld) return 0;
             _moving = true;
+            _animationFrame = null;
+            _poseParent = null;
             int result = PieceController.MoveTo(
-                GamePiece, gamePieceData, target, moveSpeed, angularSpeed, out var distance, out var distanceMagnitude);
+                GamePiece, gamePieceData, target, moveSpeed, angularSpeed, allowedRegion, out var distance,
+                out var distanceMagnitude);
 
             Distance = distance;
             DistanceMagnitude = distanceMagnitude;
@@ -250,66 +328,259 @@ namespace RobotFramework.Controllers.GamePieceSystem
             if (result == 1)
             {
                 _moving = smoothHandoff;
+                // Hold the piece where the region let it stop. Without this the per-frame snap in
+                // Controlled would drag it back onto the exact point a frame later.
+                _holdOffset = allowedRegion.IsSet
+                    ? target.InverseTransformPoint(GamePiece.transform.position)
+                    : Vector3.zero;
                 SetParent(target);
+                CaptureLocalPose();
             }
             return result;
         }
 
+        // A shared rigid frame keeps adjacent pieces clear when their target mechanisms articulate.
+        internal void HoldInAnimationFrame(Transform frame)
+        {
+            if (!_gamePieceWorld || _animationFrame == frame) return;
+            RestoreLocalPose();
+            var parent = frame ? frame : GamePiece.owner.transform;
+            _animationFrame = frame;
+            transform.SetParent(parent, true);
+            _colliderParent.SetParent(parent, true);
+            CaptureLocalPose();
+            _holdOffset = _localPose.position;
+        }
+
+        internal bool MoveToReservedPosition(Transform target, Vector3 offset, float speed, float acceleration,
+            float deceleration, float angularSpeed, bool smoothHandoff, Func<Vector3, bool> canMove,
+            GamePieceGraph.ConnectionArc? arc, bool carryTime, ref float curveProgress, ref float currentSpeed,
+            ref float time)
+        {
+            if (!_gamePieceWorld) return false;
+
+            var goal = target.TransformPoint(offset);
+            var currentPosition = AnimationPosition;
+            Distance = goal - currentPosition;
+            DistanceMagnitude = Distance.magnitude;
+            float remaining = arc is { } path ? path.Length * (1f - curveProgress) : DistanceMagnitude;
+            float duration = carryTime ? GetTravelTime(remaining, speed, acceleration, currentSpeed) : time;
+            bool reachedWaypoint = carryTime && duration <= time;
+            duration = Mathf.Min(time, duration);
+            float nextSpeed = currentSpeed;
+            float step = GetTravelDistance(remaining, speed, acceleration, deceleration, duration, ref nextSpeed);
+            time -= duration;
+            bool reachedBrakingEndpoint = deceleration > 0f && remaining - step <= 0.00001f;
+            float progress = curveProgress;
+            Vector3 position;
+            bool arrived;
+            if (arc is { } connection)
+            {
+                progress = speed == 0f || connection.Length <= 0f || reachedWaypoint || reachedBrakingEndpoint
+                    ? 1f : Mathf.Clamp01(curveProgress + step / connection.Length);
+                position = connection.Evaluate(progress);
+                arrived = progress >= 1f;
+            }
+            else
+            {
+                position = speed == 0f || reachedWaypoint || reachedBrakingEndpoint
+                    ? goal : Vector3.MoveTowards(currentPosition, goal, step);
+                arrived = position == goal;
+            }
+            if (arrived) position = goal;
+            if (!canMove(position))
+            {
+                currentSpeed = 0f;
+                return false;
+            }
+            curveProgress = progress;
+            currentSpeed = nextSpeed;
+
+            var currentRotation = _poseParent ? _poseParent.rotation * _localPose.rotation : transform.rotation;
+            var targetRotation = PieceController.ResolveTargetRotation(currentRotation, target.rotation, gamePieceData);
+            var rotation = angularSpeed == 0f ? targetRotation :
+                Quaternion.RotateTowards(currentRotation, targetRotation, angularSpeed * duration);
+            if (_animationFrame && !_isControlled && GamePiece.owner) IgnoreRobot();
+            transform.SetPositionAndRotation(position, rotation);
+            GamePiece.rigidbody.position = position;
+            GamePiece.rigidbody.rotation = rotation;
+            GamePiece.rigidbody.velocity = Vector3.zero;
+            GamePiece.rigidbody.angularVelocity = Vector3.zero;
+            GamePiece.rigidbody.useGravity = false;
+            _colliderParent.SetPositionAndRotation(transform.TransformPoint(_startPosition), rotation * _startRotation);
+            _moving = !arrived || smoothHandoff;
+
+            if (arrived)
+            {
+                _holdOffset = offset;
+                if (_animationFrame) GamePiece.owner = target.gameObject;
+                else SetParent(target);
+            }
+            CaptureLocalPose();
+            return arrived;
+        }
+
+        // Intermediate legs use only the time needed to reach the waypoint, leaving the rest for the next leg.
+        private static float GetTravelTime(float remainingMeters, float maxSpeed, float acceleration, float currentSpeed)
+        {
+            if (maxSpeed == 0f || remainingMeters <= 0f) return 0f;
+            if (maxSpeed < 0f) return float.PositiveInfinity;
+
+            float distance = remainingMeters / GamePieceRegion.InchesToMeters;
+            float speed = Mathf.Min(currentSpeed, maxSpeed);
+            if (acceleration <= 0f || speed >= maxSpeed) return distance / maxSpeed;
+
+            float accelerationTime = (maxSpeed - speed) / acceleration;
+            float accelerationDistance = (speed + maxSpeed) * 0.5f * accelerationTime;
+            if (distance >= accelerationDistance)
+                return accelerationTime + (distance - accelerationDistance) / maxSpeed;
+
+            float arrivalSpeed = Mathf.Sqrt(speed * speed + 2f * acceleration * distance);
+            return 2f * distance / (speed + arrivalSpeed);
+        }
+
+        private static float GetTravelDistance(float remainingMeters, float maxSpeed, float acceleration,
+            float deceleration, float time, ref float currentSpeed)
+        {
+            if (maxSpeed == 0f || remainingMeters <= 0f) return 0f;
+
+            float metersPerInch = GamePieceRegion.InchesToMeters;
+            if (maxSpeed < 0f || (acceleration <= 0f && deceleration <= 0f))
+            {
+                currentSpeed = Mathf.Max(0f, maxSpeed);
+                return maxSpeed * metersPerInch * time;
+            }
+
+            float remaining = remainingMeters / metersPerInch;
+            float speed = Mathf.Min(currentSpeed, maxSpeed);
+            float peakSpeed = maxSpeed;
+            if (deceleration > 0f)
+            {
+                float stoppingSpeedSquared = 2f * deceleration * remaining;
+                // Solve for the speed where the acceleration and braking distances meet.
+                float peakSpeedSquared = acceleration > 0f
+                    ? (acceleration * stoppingSpeedSquared + deceleration * speed * speed) / (acceleration + deceleration)
+                    : stoppingSpeedSquared;
+                peakSpeed = Mathf.Min(maxSpeed, Mathf.Sqrt(peakSpeedSquared));
+            }
+
+            if (acceleration <= 0f) speed = Mathf.Max(speed, peakSpeed);
+            float accelerationTime = acceleration > 0f ? Mathf.Clamp((peakSpeed - speed) / acceleration, 0f, time) : 0f;
+            float acceleratedSpeed = speed + acceleration * accelerationTime;
+            float distance = (speed + acceleratedSpeed) * 0.5f * accelerationTime;
+            time -= accelerationTime;
+            speed = acceleratedSpeed;
+
+            float cruiseDistance = deceleration > 0f
+                ? Mathf.Max(0f, remaining - distance - speed * speed / (2f * deceleration))
+                : float.PositiveInfinity;
+            float cruiseTime = speed > 0f ? Mathf.Min(time, cruiseDistance / speed) : 0f;
+            distance += speed * cruiseTime;
+            time -= cruiseTime;
+
+            if (deceleration > 0f)
+            {
+                float brakingTime = Mathf.Min(time, speed / deceleration);
+                float brakedSpeed = Mathf.Max(0f, speed - deceleration * brakingTime);
+                distance += (speed + brakedSpeed) * 0.5f * brakingTime;
+                speed = brakedSpeed;
+            }
+
+            currentSpeed = speed;
+            return distance * metersPerInch;
+        }
+
         /// <summary>Releases with force in the holding target's local axes, independent of piece symmetry.</summary>
-        public MoSimResult<MoSimLib.Void> Release(Vector3 force, ForceMode forceMode = ForceMode.Impulse)
+        public MoSimResult<MoSimLib.Void> Release(Vector3 force, ForceMode forceMode) =>
+            Release(force, forceMode, false);
+
+        /// <summary>Optionally adds the holding body's velocity at the piece's position.</summary>
+        public MoSimResult<MoSimLib.Void> Release(Vector3 force, ForceMode forceMode = ForceMode.Impulse,
+            bool inheritParentVelocity = false)
         {
             var version = MoSim.ActiveVersion;
-            ReleaseV1(force, forceMode);
+            ReleaseV1(force, forceMode, inheritParentVelocity);
             return MoSimResult<MoSimLib.Void>.Success(new MoSimLib.Void());
         }
 
-        private void ReleaseV1(Vector3 force, ForceMode forceMode = ForceMode.Impulse)
+        private void EndAnimation()
+        {
+            // Release can happen after physics but before LateUpdate.
+            RestoreLocalPose();
+            _poseParent = null;
+            _animationFrame = null;
+        }
+
+        private void ReleaseV1(Vector3 force, ForceMode forceMode, bool inheritParentVelocity)
         {
             if (!_gamePieceWorld) return;
+            PossessionVersion++;
+            EndAnimation();
             // Capture the holding frame before SetParent replaces the owner with the world.
             var worldForce = GamePiece.owner.transform.TransformDirection(force);
+            var inheritedVelocity = inheritParentVelocity ? GetHoldingVelocity() : Vector3.zero;
+            _holdOffset = Vector3.zero;
             UseRobot();
             var rb = Utils.FindParentObjectComponent<Rigidbody>(GamePiece.gameObject);
             SetParent(_gamePieceWorld);
             _colliderParent.parent = gameObject.transform;
             _colliderParent.localPosition = Vector3.zero + _startPosition;
             _colliderParent.localRotation = Quaternion.identity * _startRotation;
-            GamePiece.rigidbody.velocity = Vector3.zero;
+            GamePiece.rigidbody.velocity = inheritedVelocity;
             GamePiece.rigidbody.angularVelocity = Vector3.zero;
             GamePiece.rigidbody.AddForce(worldForce, forceMode);
             if (rb && forceMode != ForceMode.VelocityChange) rb.AddForceAtPosition(-worldForce, GamePiece.transform.position, forceMode);
         }
 
         /// <summary>Starts force in the holding target's axes, then follows the piece's rotation during release.</summary>
-        public MoSimResult<IEnumerator> ContinuedRelease(Vector3 force, float time, float maxSpeed, ForceMode forceMode = ForceMode.Impulse)
+        public MoSimResult<IEnumerator> ContinuedRelease(Vector3 force, float time, float maxSpeed,
+            ForceMode forceMode) =>
+            ContinuedRelease(force, time, maxSpeed, forceMode, false);
+
+        /// <summary>Optionally inherits holding-body velocity and measures maxSpeed relative to that initial velocity.</summary>
+        public MoSimResult<IEnumerator> ContinuedRelease(Vector3 force, float time, float maxSpeed,
+            ForceMode forceMode = ForceMode.Impulse, bool inheritParentVelocity = false)
         {
             var version = MoSim.ActiveVersion;
-            return MoSimResult<IEnumerator>.Success(ContinuedReleaseV1(force, time, maxSpeed, forceMode));
+            return MoSimResult<IEnumerator>.Success(ContinuedReleaseV1(force, time, maxSpeed, forceMode, inheritParentVelocity));
         }
 
-        private IEnumerator ContinuedReleaseV1(Vector3 force, float time, float maxSpeed, ForceMode forceMode = ForceMode.Impulse)
+        private IEnumerator ContinuedReleaseV1(Vector3 force, float time, float maxSpeed, ForceMode forceMode,
+            bool inheritParentVelocity)
         {
             if (!_gamePieceWorld) yield break;
+            int releaseVersion = ++PossessionVersion;
+            EndAnimation();
             // Cancel the initial symmetric orientation, while retaining a piece-local force after detachment.
             var localForce = transform.InverseTransformDirection(GamePiece.owner.transform.TransformDirection(force));
+            var inheritedVelocity = inheritParentVelocity ? GetHoldingVelocity() : Vector3.zero;
+            _holdOffset = Vector3.zero;
             UseRobot();
             SetParent(_gamePieceWorld);
             var startTime = Time.time;
             _colliderParent.parent = gameObject.transform;
             _colliderParent.localPosition = Vector3.zero + _startPosition;
             _colliderParent.localRotation = Quaternion.identity * _startRotation;
-            GamePiece.rigidbody.velocity = Vector3.zero;
+            GamePiece.rigidbody.velocity = inheritedVelocity;
             GamePiece.rigidbody.angularVelocity = Vector3.zero;
             
-            while (Time.time - startTime < time)
+            while (PossessionVersion == releaseVersion && Time.time - startTime < time)
             {
-                if (GamePiece.rigidbody.velocity.magnitude < maxSpeed)
+                if ((GamePiece.rigidbody.velocity - inheritedVelocity).magnitude < maxSpeed)
                 {
                     GamePiece.rigidbody.AddForce(transform.TransformDirection(localForce), forceMode);
                 }
                 yield return null;
                 yield return new WaitForFixedUpdate();
             }
+        }
+
+        private Vector3 GetHoldingVelocity()
+        {
+            // The piece can be parented to a shared animation frame while its owner is the holding mechanism.
+            var holdingBody = GamePiece.owner.GetComponentInParent<Rigidbody>();
+            // IgnoreRobot moves the held body's center of mass to the mechanism pivot.
+            return holdingBody ? holdingBody.GetPointVelocity(transform.position) : Vector3.zero;
         }
 
         private void SetParent(Transform parent)
@@ -323,25 +594,26 @@ namespace RobotFramework.Controllers.GamePieceSystem
         private void Controlled(bool smoothHandoff = false)
         {
             if (!_gamePieceWorld) return;
-            GamePiece.transform.parent = GamePiece.owner.transform;
+            GamePiece.transform.parent = _animationFrame ? _animationFrame : GamePiece.owner.transform;
             if (!_isControlled)
             {
                 IgnoreRobot();
             }
 
-            if (!smoothHandoff)
+            if (!smoothHandoff && !_animationFrame)
             {
                 GamePiece.transform.rotation = PieceController.ResolveTargetRotation(
                     GamePiece.transform.rotation, GamePiece.owner.transform.rotation, gamePieceData);
-                GamePiece.transform.localPosition = Vector3.zero;
+                GamePiece.transform.localPosition = _holdOffset;
 
                 // The colliders are siblings of the carried piece; retain its symmetric orientation.
                 var localRotation = GamePiece.transform.localRotation;
-                _colliderParent.localPosition = localRotation * _startPosition;
+                _colliderParent.localPosition = _holdOffset + localRotation * _startPosition;
                 _colliderParent.localRotation = localRotation * _startRotation;
                 GamePiece.rigidbody.rotation = GamePiece.transform.rotation;
                 GamePiece.rigidbody.position = GamePiece.transform.position;
             }
+            CaptureLocalPose();
             GamePiece.rigidbody.useGravity = false;
             GamePiece.rigidbody.velocity = Vector3.zero;
             GamePiece.rigidbody.angularVelocity = Vector3.zero;

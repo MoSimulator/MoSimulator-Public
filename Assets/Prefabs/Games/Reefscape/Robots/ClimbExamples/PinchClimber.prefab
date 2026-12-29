@@ -678,7 +678,7 @@ Transform:
   serializedVersion: 2
   m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}
   m_LocalPosition: {x: -0.0222, y: 0, z: -0.0093}
-  m_LocalScale: {x: 1, y: 1, z: 1}
+  m_LocalScale: {x: -1, y: 1, z: 1}
   m_ConstrainProportionsScale: 0
   m_Children: []
   m_Father: {fileID: 8437707571181372346}
@@ -864,6 +864,10 @@ MonoBehaviour:
   useMomentum: 0
   momentumAcceleration: 0
   rollerAxis: 0
+  springAxis: 0
+  allowedDirection: 0
+  allowedVelocity: 0
+  hardStopPoint: 0
 --- !u!1 &2541069433901045065
 GameObject:
   m_ObjectHideFlags: 0
@@ -891,7 +895,7 @@ Transform:
   serializedVersion: 2
   m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}
   m_LocalPosition: {x: -0.0222, y: 0, z: -0.0093}
-  m_LocalScale: {x: 1, y: 1, z: 1}
+  m_LocalScale: {x: -1, y: 1, z: 1}
   m_ConstrainProportionsScale: 0
   m_Children: []
   m_Father: {fileID: 5056897241571188224}
@@ -1752,6 +1756,10 @@ MonoBehaviour:
   useMomentum: 0
   momentumAcceleration: 0
   rollerAxis: 0
+  springAxis: 0
+  allowedDirection: 0
+  allowedVelocity: 0
+  hardStopPoint: 0
 --- !u!1 &6047123341233864083
 GameObject:
   m_ObjectHideFlags: 0
@@ -2126,6 +2134,10 @@ MonoBehaviour:
   useMomentum: 0
   momentumAcceleration: 0
   rollerAxis: 0
+  springAxis: 0
+  allowedDirection: 0
+  allowedVelocity: 0
+  hardStopPoint: 0
 --- !u!1 &6416671422167094311
 GameObject:
   m_ObjectHideFlags: 0
@@ -2179,6 +2191,10 @@ MonoBehaviour:
   useMomentum: 0
   momentumAcceleration: 0
   rollerAxis: 0
+  springAxis: 0
+  allowedDirection: 0
+  allowedVelocity: 0
+  hardStopPoint: 0
 --- !u!1 &6705241551402297871
 GameObject:
   m_ObjectHideFlags: 0
@@ -2759,8 +2775,22 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 421beba0f51efa74ab0050387b64c5a1, type: 3}
   m_Name: 
   m_EditorClassIdentifier: 
+  brakeModeMultiplyer: 1
+  ignoreDisabledMode: 0
+  lockJointOnDisable: 0
+  movementAudioClip: {fileID: 0}
+  audioErrorThreshold: 3
+  audioErrorDeltaThreshold: 25
+  movementAudioPitchRange: {x: 0.95, y: 1.1}
+  movementAudioVolumeRange: {x: 0.1, y: 0.25}
+  audioPitchSmoothSpeed: 8
+  audioVolumeSmoothSpeed: 8
+  audioResponseExponent: 0.75
+  debugPrint: 0
+  DebugErrorDeltaInt: 0
   CurrentValue: 0
   TargetValue: 0
+  OutputValue: 0
   _startingPosition: {x: 0, y: 0, z: 0}
   linearAxis: 0
   useDifferentEncoderAxis: 0
@@ -2768,8 +2798,10 @@ MonoBehaviour:
   flipDirection: 0
   useStartingOffset: 0
   angularAxis: 0
+  velocityAxis: 0
   noWrap: 0
   noWrapAngle: 0
+  isWrapping: 0
 --- !u!1 &8848767165511738384
 GameObject:
   m_ObjectHideFlags: 0

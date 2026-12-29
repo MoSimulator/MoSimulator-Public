@@ -1,5 +1,4 @@
 using System.Collections.Generic;
-using System.Linq;
 using Games.Rebuilt.Robots;
 using Games.Rebuilt.Scoring;
 using MoSimCore.Enums;
@@ -20,14 +19,15 @@ public class TowerClimbScoring : MonoBehaviour, IScorer
     private OverlapBoxBounds ValidClimbCheck;
     private OverlapBoxBounds L2BumperZone;
     private OverlapBoxBounds L3BumperZone;
-    private OverlapBoxBounds L1BumperZone;
+    private LayerMask robotMask;
+    private Collider[] overlapHits = new Collider[32];
 
     private HashSet<Rigidbody> rawRigidbodies;
     private HashSet<RebuiltRobotBase> robots;
 
     private HashSet<Collider> allL2Colliders;
     private HashSet<Collider> allL3Colliders;
-    private HashSet<Collider> allL1Colliders;
+    private System.Predicate<RebuiltRobotBase> isGrounded;
 
     private Dictionary<RebuiltRobotBase, ClimbHeight> robotsClimbed;
 
@@ -58,13 +58,13 @@ public class TowerClimbScoring : MonoBehaviour, IScorer
         ValidClimbCheck = new OverlapBoxBounds(validClimbCheck, false);
         L2BumperZone = new OverlapBoxBounds(l2BumperZone, false);
         L3BumperZone = new OverlapBoxBounds(l3BumperZone, false);
-        L1BumperZone = new OverlapBoxBounds(l1BumperZone, false);
+        robotMask = LayerMask.GetMask("Robot");
 
         rawRigidbodies = new HashSet<Rigidbody>();
         robots = new HashSet<RebuiltRobotBase>();
         allL2Colliders = new HashSet<Collider>();
         allL3Colliders = new HashSet<Collider>();
-        allL1Colliders = new HashSet<Collider>();
+        isGrounded = IsGrounded;
 
         quickLookup = new Dictionary<RebuiltRobotBase, DriveController>();
         robotsClimbed = new Dictionary<RebuiltRobotBase, ClimbHeight>();
@@ -74,63 +74,32 @@ public class TowerClimbScoring : MonoBehaviour, IScorer
     void FixedUpdate()
     {
         rawRigidbodies.Clear();
-        var climbCheck = ValidClimbCheck.OverlapBox(LayerMask.GetMask("Robot"));
-        foreach (var lowCollider in climbCheck)
+        int hitCount = Overlap(ValidClimbCheck);
+        for (int i = 0; i < hitCount; i++)
         {
-            rawRigidbodies.Add(lowCollider.attachedRigidbody);
+            var body = overlapHits[i].attachedRigidbody;
+            if (body) rawRigidbodies.Add(body);
+        }
+        System.Array.Clear(overlapHits, 0, hitCount);
+
+        foreach (var body in rawRigidbodies)
+        {
+            var root = Utils.FindParentObjectComponent<RebuiltRobotBase>(body.gameObject);
+            if (root && root.Alliance == Alliance) robots.Add(root);
         }
 
-        allL2Colliders.Clear();
-        var l2ClimbCheck = L2BumperZone.OverlapBox(LayerMask.GetMask("Robot"));
-        foreach (var highCollider in l2ClimbCheck)
-        {
-            allL2Colliders.Add(highCollider);
-        }
-
-        allL3Colliders.Clear();
-        var l3ClimbCheck = L3BumperZone.OverlapBox(LayerMask.GetMask("Robot"));
-        foreach (var highCollider in l3ClimbCheck)
-        {
-            allL3Colliders.Add(highCollider);
-        }
-
-        allL1Colliders.Clear();
-        var l1ClimbCheck = L1BumperZone.OverlapBox(LayerMask.GetMask("Robot"));
-        foreach (var highCollider in l1ClimbCheck)
-        {
-            allL1Colliders.Add(highCollider);
-        }
-
-        foreach (var root in rawRigidbodies
-            .Select(possibleRobot => Utils.FindParentObjectComponent<RebuiltRobotBase>(possibleRobot.gameObject))
-            .Where(root => root && root.Alliance == Alliance))
-        {
-            robots.Add(root);
-        }
-
-        foreach (var robot in robots.ToList())
-        {
-            if (!quickLookup.TryGetValue(robot, out var controller))
-            {
-                controller = robot.GetComponent<DriveController>();
-                quickLookup[robot] = controller;
-            }
-
-            if (controller && controller.IsTouchingGround)
-            {
-                robots.Remove(robot);
-            }
-        }
-
+        robots.RemoveWhere(isGrounded);
         robotsClimbed.Clear();
+        allL2Colliders.Clear();
+        allL3Colliders.Clear();
+        if (robots.Count == 0) return;
+
+        CollectColliders(L2BumperZone, allL2Colliders);
+        CollectColliders(L3BumperZone, allL3Colliders);
         foreach (var robot in robots)
         {
             var bump = robot.BumperCollider;
 
-            if (allL1Colliders.Contains(bump))
-            {
-                robotsClimbed[robot] = ClimbHeight.L1;
-            }
             if (allL2Colliders.Contains(bump))
             {
                 robotsClimbed[robot] = ClimbHeight.L2;
@@ -144,12 +113,35 @@ public class TowerClimbScoring : MonoBehaviour, IScorer
                 robotsClimbed[robot] = ClimbHeight.L1;
             }
         }
-
-
     }
 
+    private bool IsGrounded(RebuiltRobotBase robot)
+    {
+        if (!quickLookup.TryGetValue(robot, out var controller))
+        {
+            controller = robot.GetComponent<DriveController>();
+            quickLookup[robot] = controller;
+        }
 
+        return controller && controller.IsTouchingGround;
+    }
 
+    private void CollectColliders(OverlapBoxBounds zone, HashSet<Collider> colliders)
+    {
+        int count = Overlap(zone);
+        for (int i = 0; i < count; i++) colliders.Add(overlapHits[i]);
+        System.Array.Clear(overlapHits, 0, count);
+    }
+
+    private int Overlap(OverlapBoxBounds zone)
+    {
+        while (true)
+        {
+            int count = zone.OverlapBoxNonAlloc(ref overlapHits, robotMask);
+            if (count < overlapHits.Length) return count;
+            overlapHits = new Collider[overlapHits.Length * 2];
+        }
+    }
     void IScorer.AddScore(IScoreData scoreData, GameState gameState)
     {
         if (scoreData is RebuiltScoreData rebuiltScoreData)

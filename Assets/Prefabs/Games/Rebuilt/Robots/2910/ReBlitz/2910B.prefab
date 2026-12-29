@@ -1745,10 +1745,12 @@ MonoBehaviour:
   motorSlipResponse: 1
   frictionCoupledToNormal: 0
   frictionCoefficient: 3
+  stiction: 0
   oppositeReaction: 1
   ignoreLayers:
     serializedVersion: 2
     m_Bits: 72
+  overlapReuse: 0
   motor: 3
   ignoreDefaultMaxRpm: 0
   models: []
@@ -4307,10 +4309,12 @@ MonoBehaviour:
   motorSlipResponse: 1
   frictionCoupledToNormal: 0
   frictionCoefficient: 3
+  stiction: 0
   oppositeReaction: 1
   ignoreLayers:
     serializedVersion: 2
     m_Bits: 72
+  overlapReuse: 0
   motor: 3
   ignoreDefaultMaxRpm: 0
   models: []
@@ -7361,10 +7365,12 @@ MonoBehaviour:
   motorSlipResponse: 1
   frictionCoupledToNormal: 0
   frictionCoefficient: 3
+  stiction: 0
   oppositeReaction: 1
   ignoreLayers:
     serializedVersion: 2
     m_Bits: 72
+  overlapReuse: 0
   motor: 3
   ignoreDefaultMaxRpm: 0
   models: []
@@ -8194,10 +8200,12 @@ MonoBehaviour:
   motorSlipResponse: 1
   frictionCoupledToNormal: 0
   frictionCoefficient: 3
+  stiction: 0
   oppositeReaction: 1
   ignoreLayers:
     serializedVersion: 2
     m_Bits: 0
+  overlapReuse: 0
   motor: 0
   ignoreDefaultMaxRpm: 0
   models:
@@ -9041,10 +9049,12 @@ MonoBehaviour:
   motorSlipResponse: 0.5
   frictionCoupledToNormal: 0
   frictionCoefficient: 3
+  stiction: 0
   oppositeReaction: 1
   ignoreLayers:
     serializedVersion: 2
     m_Bits: 64
+  overlapReuse: 0
   motor: 0
   ignoreDefaultMaxRpm: 0
   models: []
@@ -11741,10 +11751,12 @@ MonoBehaviour:
   motorSlipResponse: 1
   frictionCoupledToNormal: 0
   frictionCoefficient: 3
+  stiction: 0
   oppositeReaction: 0
   ignoreLayers:
     serializedVersion: 2
     m_Bits: 64
+  overlapReuse: 0
   motor: 0
   ignoreDefaultMaxRpm: 0
   models: []
@@ -13370,10 +13382,12 @@ MonoBehaviour:
   motorSlipResponse: 1
   frictionCoupledToNormal: 0
   frictionCoefficient: 3
+  stiction: 0
   oppositeReaction: 1
   ignoreLayers:
     serializedVersion: 2
     m_Bits: 64
+  overlapReuse: 0
   motor: 5
   ignoreDefaultMaxRpm: 0
   models: []
@@ -18898,10 +18912,12 @@ MonoBehaviour:
   motorSlipResponse: 1
   frictionCoupledToNormal: 0
   frictionCoefficient: 3
+  stiction: 0
   oppositeReaction: 1
   ignoreLayers:
     serializedVersion: 2
     m_Bits: 0
+  overlapReuse: 0
   motor: 0
   ignoreDefaultMaxRpm: 0
   models: []
@@ -22054,10 +22070,12 @@ MonoBehaviour:
   motorSlipResponse: 1
   frictionCoupledToNormal: 0
   frictionCoefficient: 3
+  stiction: 0
   oppositeReaction: 1
   ignoreLayers:
     serializedVersion: 2
     m_Bits: 0
+  overlapReuse: 0
   motor: 0
   ignoreDefaultMaxRpm: 0
   models: []
@@ -22848,6 +22866,7 @@ MonoBehaviour:
     _obfuscationKey: 749920827
     _encryptedValue: 1815381085
   maxOmega: 0
+  headingOffsetDegrees: 180
   motor:
     motorType: 1
     config:
@@ -23134,10 +23153,6 @@ MonoBehaviour:
     m_ActionName: 'Robot/SwapCamera[/Keyboard/p]'
   - m_PersistentCalls:
       m_Calls: []
-    m_ActionId: 16a3d8d8-73d7-4123-8b29-a7800f53e576
-    m_ActionName: 'Robot/L4[/Keyboard/r]'
-  - m_PersistentCalls:
-      m_Calls: []
     m_ActionId: 67c4581d-fb13-48c8-9afd-49adcedc64ad
     m_ActionName: 'Robot/Stow[/Keyboard/c]'
   - m_PersistentCalls:
@@ -23148,14 +23163,6 @@ MonoBehaviour:
       m_Calls: []
     m_ActionId: bee10e9a-92da-4a8e-b845-83402506e590
     m_ActionName: 'Robot/Intake[/Keyboard/shift,/XInputControllerWindows/leftTrigger]'
-  - m_PersistentCalls:
-      m_Calls: []
-    m_ActionId: 68c29949-f616-4557-8d64-e8ba3614a005
-    m_ActionName: 'Robot/L3[/XInputControllerWindows/buttonWest,/Keyboard/v]'
-  - m_PersistentCalls:
-      m_Calls: []
-    m_ActionId: aeb6b3ac-dfc4-44bb-8cd8-59b158b33268
-    m_ActionName: 'Robot/L2[/XInputControllerWindows/buttonEast,/Keyboard/c]'
   - m_PersistentCalls:
       m_Calls: []
     m_ActionId: 75758fa5-e79e-4435-acda-4a0bf1b16117
@@ -23220,6 +23227,10 @@ MonoBehaviour:
       m_Calls: []
     m_ActionId: 2fee38ea-e1a8-4271-8ff8-e56aaf21ca1f
     m_ActionName: 'Robot/RobotSpecial3[/Gamepad/buttonEast,/Keyboard/o]'
+  - m_PersistentCalls:
+      m_Calls: []
+    m_ActionId: d9669b06-7a73-47c3-a2ed-e4d586c0b5d7
+    m_ActionName: 'Robot/DpadR[/SwitchProControllerHID/dpad/right,/Keyboard/x]'
   m_NeverAutoSwitchControlSchemes: 0
   m_DefaultControlScheme: Robot 1
   m_DefaultActionMap: Robot
@@ -23756,10 +23767,12 @@ MonoBehaviour:
   motorSlipResponse: 1
   frictionCoupledToNormal: 0
   frictionCoefficient: 3
+  stiction: 0
   oppositeReaction: 1
   ignoreLayers:
     serializedVersion: 2
     m_Bits: 64
+  overlapReuse: 0
   motor: 5
   ignoreDefaultMaxRpm: 0
   models: []
@@ -24950,10 +24963,12 @@ MonoBehaviour:
   motorSlipResponse: 1
   frictionCoupledToNormal: 0
   frictionCoefficient: 3
+  stiction: 0
   oppositeReaction: 1
   ignoreLayers:
     serializedVersion: 2
     m_Bits: 72
+  overlapReuse: 0
   motor: 3
   ignoreDefaultMaxRpm: 0
   models: []
@@ -25473,10 +25488,12 @@ MonoBehaviour:
   motorSlipResponse: 1
   frictionCoupledToNormal: 0
   frictionCoefficient: 3
+  stiction: 0
   oppositeReaction: 1
   ignoreLayers:
     serializedVersion: 2
     m_Bits: 0
+  overlapReuse: 0
   motor: 4
   ignoreDefaultMaxRpm: 0
   models:
@@ -33205,10 +33222,12 @@ MonoBehaviour:
   motorSlipResponse: 1
   frictionCoupledToNormal: 0
   frictionCoefficient: 3
+  stiction: 0
   oppositeReaction: 1
   ignoreLayers:
     serializedVersion: 2
     m_Bits: 72
+  overlapReuse: 0
   motor: 0
   ignoreDefaultMaxRpm: 0
   models: []
@@ -36156,10 +36175,12 @@ MonoBehaviour:
   motorSlipResponse: 1
   frictionCoupledToNormal: 0
   frictionCoefficient: 3
+  stiction: 0
   oppositeReaction: 1
   ignoreLayers:
     serializedVersion: 2
     m_Bits: 0
+  overlapReuse: 0
   motor: 0
   ignoreDefaultMaxRpm: 0
   models: []
@@ -39839,10 +39860,12 @@ MonoBehaviour:
   motorSlipResponse: 1
   frictionCoupledToNormal: 0
   frictionCoefficient: 3
+  stiction: 0
   oppositeReaction: 1
   ignoreLayers:
     serializedVersion: 2
     m_Bits: 72
+  overlapReuse: 0
   motor: 0
   ignoreDefaultMaxRpm: 0
   models: []
@@ -40505,10 +40528,12 @@ MonoBehaviour:
   motorSlipResponse: 1
   frictionCoupledToNormal: 0
   frictionCoefficient: 3
+  stiction: 0
   oppositeReaction: 1
   ignoreLayers:
     serializedVersion: 2
     m_Bits: 72
+  overlapReuse: 0
   motor: 0
   ignoreDefaultMaxRpm: 0
   models: []
@@ -41137,10 +41162,12 @@ MonoBehaviour:
   motorSlipResponse: 1
   frictionCoupledToNormal: 0
   frictionCoefficient: 3
+  stiction: 0
   oppositeReaction: 1
   ignoreLayers:
     serializedVersion: 2
     m_Bits: 0
+  overlapReuse: 0
   motor: 0
   ignoreDefaultMaxRpm: 0
   models: []
@@ -41386,10 +41413,12 @@ MonoBehaviour:
   motorSlipResponse: 1
   frictionCoupledToNormal: 0
   frictionCoefficient: 3
+  stiction: 0
   oppositeReaction: 1
   ignoreLayers:
     serializedVersion: 2
     m_Bits: 72
+  overlapReuse: 0
   motor: 0
   ignoreDefaultMaxRpm: 0
   models: []
@@ -42008,10 +42037,12 @@ MonoBehaviour:
   motorSlipResponse: 1
   frictionCoupledToNormal: 0
   frictionCoefficient: 3
+  stiction: 0
   oppositeReaction: 1
   ignoreLayers:
     serializedVersion: 2
     m_Bits: 64
+  overlapReuse: 0
   motor: 5
   ignoreDefaultMaxRpm: 0
   models: []
@@ -42447,10 +42478,12 @@ MonoBehaviour:
   motorSlipResponse: 1
   frictionCoupledToNormal: 0
   frictionCoefficient: 3
+  stiction: 0
   oppositeReaction: 0
   ignoreLayers:
     serializedVersion: 2
     m_Bits: 64
+  overlapReuse: 0
   motor: 0
   ignoreDefaultMaxRpm: 0
   models: []
@@ -45146,10 +45179,12 @@ MonoBehaviour:
   motorSlipResponse: 1
   frictionCoupledToNormal: 0
   frictionCoefficient: 3
+  stiction: 0
   oppositeReaction: 1
   ignoreLayers:
     serializedVersion: 2
     m_Bits: 0
+  overlapReuse: 0
   motor: 0
   ignoreDefaultMaxRpm: 0
   models: []
@@ -46744,10 +46779,12 @@ MonoBehaviour:
   motorSlipResponse: 1
   frictionCoupledToNormal: 0
   frictionCoefficient: 3
+  stiction: 0
   oppositeReaction: 1
   ignoreLayers:
     serializedVersion: 2
     m_Bits: 0
+  overlapReuse: 0
   motor: 0
   ignoreDefaultMaxRpm: 0
   models: []
@@ -51797,10 +51834,12 @@ MonoBehaviour:
   motorSlipResponse: 1
   frictionCoupledToNormal: 0
   frictionCoefficient: 3
+  stiction: 0
   oppositeReaction: 1
   ignoreLayers:
     serializedVersion: 2
     m_Bits: 64
+  overlapReuse: 0
   motor: 5
   ignoreDefaultMaxRpm: 0
   models: []
@@ -52269,10 +52308,12 @@ MonoBehaviour:
   motorSlipResponse: 1
   frictionCoupledToNormal: 0
   frictionCoefficient: 3
+  stiction: 0
   oppositeReaction: 1
   ignoreLayers:
     serializedVersion: 2
     m_Bits: 64
+  overlapReuse: 0
   motor: 5
   ignoreDefaultMaxRpm: 0
   models: []
@@ -53487,10 +53528,12 @@ MonoBehaviour:
   motorSlipResponse: 1
   frictionCoupledToNormal: 0
   frictionCoefficient: 3
+  stiction: 0
   oppositeReaction: 0
   ignoreLayers:
     serializedVersion: 2
     m_Bits: 64
+  overlapReuse: 0
   motor: 0
   ignoreDefaultMaxRpm: 0
   models: []
@@ -53929,10 +53972,12 @@ MonoBehaviour:
   motorSlipResponse: 1
   frictionCoupledToNormal: 0
   frictionCoefficient: 3
+  stiction: 0
   oppositeReaction: 1
   ignoreLayers:
     serializedVersion: 2
     m_Bits: 0
+  overlapReuse: 0
   motor: 0
   ignoreDefaultMaxRpm: 0
   models: []

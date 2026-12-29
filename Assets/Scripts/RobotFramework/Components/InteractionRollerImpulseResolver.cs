@@ -68,6 +68,7 @@ namespace RobotFramework.Components
 
             var manager = new GameObject(nameof(InteractionRollerImpulseResolver));
             DontDestroyOnLoad(manager);
+            manager.AddComponent<InteractionRollerQueries>();
             manager.AddComponent<InteractionRollerImpulseResolver>();
         }
 
@@ -249,11 +250,12 @@ namespace RobotFramework.Components
         }
 
         private static ConditionalWeakTable<Component, KeyHolder> _keys = new();
+        private static readonly ConditionalWeakTable<Component, KeyHolder>.CreateValueCallback BuildCachedKey = BuildKey;
 
         internal static void Reset() => _keys = new ConditionalWeakTable<Component, KeyHolder>();
 
         internal static string ForComponent(Component component)
-            => _keys.GetValue(component, BuildKey).Value;
+            => _keys.GetValue(component, BuildCachedKey).Value;
 
         private static KeyHolder BuildKey(Component component)
         {

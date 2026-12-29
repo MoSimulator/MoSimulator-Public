@@ -15,7 +15,7 @@ namespace Games.Rebuilt.Scoring
         [field: SerializeField] public Alliance Alliance { get; private set; }
 
         private HashSet<GameObject> scoredPieces;
-        private HashSet<GameObject> previousOccupyObjects;
+        private HashSet<GameObject> currentObjects;
         private MoSimLib.SecureFloat autoScore;
         private MoSimLib.SecureFloat totalScore;
         private List<RebuiltGamePieceController> occupyObjects;
@@ -23,6 +23,7 @@ namespace Games.Rebuilt.Scoring
         private HashSet<RebuiltGamePieceController> uniquePieces;
         private Vector3[] halfExtents;
         private List<RebuiltGamePieceController> pieces;
+        private Collider[] overlapHits = new Collider[32];
         private LayerMask peiceMask;
         private float disableDelay;
 
@@ -41,7 +42,7 @@ namespace Games.Rebuilt.Scoring
         private void Awake()
         {
             scoredPieces = new HashSet<GameObject>();
-            previousOccupyObjects = new HashSet<GameObject>();
+            currentObjects = new HashSet<GameObject>();
             halfExtents = new Vector3[occupyColliders.Length];
             occupyObjects = new List<RebuiltGamePieceController>();
             uniquePieces = new HashSet<RebuiltGamePieceController>();
@@ -52,10 +53,10 @@ namespace Games.Rebuilt.Scoring
             disableDelay = 3;
             peiceMask = LayerMask.GetMask("GamePiece1");
 
-            foreach (var coll in occupyColliders)
+            for (int i = 0; i < occupyColliders.Length; i++)
             {
+                var coll = occupyColliders[i];
                 Vector3 localHalfExtents = Vector3.zero;
-                int index = Array.IndexOf(occupyColliders, coll);
 
                 if (coll is BoxCollider boxCollider)
                 {
@@ -77,8 +78,7 @@ namespace Games.Rebuilt.Scoring
                     }
                 }
 
-                if (index >= 0 && index < halfExtents.Length)
-                    halfExtents[index] = localHalfExtents;
+                halfExtents[i] = localHalfExtents;
             }
         }
 
@@ -153,18 +153,14 @@ namespace Games.Rebuilt.Scoring
 
         private void CompareObjects(bool shouldScore = true)
         {
-            HashSet<GameObject> currentObjects = new HashSet<GameObject>();
             foreach (var piece in occupyObjects)
             {
-                currentObjects.Add(piece.gameObject);
-
-                if (!scoredPieces.Contains(piece.gameObject))
+                var obj = piece.gameObject;
+                if (currentObjects.Add(obj) && !scoredPieces.Contains(obj))
                 {
                     // Tracked either way. A piece still inside its debounce window has to be recorded as
                     // present, or it would be treated as a fresh arrival the moment the window expires
                     // while it is sitting in the hub.
-                    scoredPieces.Add(piece.gameObject);
-
                     if (!piece.TryClaimScore())
                     {
                         continue;
@@ -191,7 +187,8 @@ namespace Games.Rebuilt.Scoring
                 }
             }
 
-            scoredPieces.RemoveWhere(obj => !currentObjects.Contains(obj));
+            (scoredPieces, currentObjects) = (currentObjects, scoredPieces);
+            currentObjects.Clear();
         }
 
         private List<RebuiltGamePieceController> OccupyPieces()
@@ -199,21 +196,26 @@ namespace Games.Rebuilt.Scoring
             uniquePieces.Clear();
             pieces.Clear();
 
-            foreach (var coll in occupyColliders)
+            for (int i = 0; i < occupyColliders.Length; i++)
             {
-                var overlapBox = Physics.OverlapBox(
-                    coll.gameObject.transform.position,
-                    halfExtents[Array.IndexOf(occupyColliders, coll)],
-                    coll.gameObject.transform.rotation,
-                    peiceMask);
-
-                foreach (var box in overlapBox)
+                var volume = occupyColliders[i].transform;
+                var position = volume.position;
+                var rotation = volume.rotation;
+                int hitCount;
+                while (true)
                 {
-                    var piece = Utils.FindParentObjectComponent<RebuiltGamePieceController>(box.gameObject);
-                    if (!piece) continue;
-                    if (uniquePieces.Contains(piece)) continue;
-                    uniquePieces.Add(piece);
+                    hitCount = PhysicsOverlap.Box(position, halfExtents[i], overlapHits, rotation, peiceMask);
+                    // A full buffer may be truncated. Grow and retry so dense hubs still count every piece.
+                    if (hitCount < overlapHits.Length) break;
+                    overlapHits = new Collider[overlapHits.Length * 2];
                 }
+
+                for (int hit = 0; hit < hitCount; hit++)
+                {
+                    var piece = Utils.FindParentObjectComponent<RebuiltGamePieceController>(overlapHits[hit].gameObject);
+                    if (piece) uniquePieces.Add(piece);
+                }
+                Array.Clear(overlapHits, 0, hitCount);
             }
 
             pieces.AddRange(uniquePieces);

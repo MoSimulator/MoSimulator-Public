@@ -11,8 +11,6 @@ namespace MoSimCore.Settings
         public static Action<string, bool, string> SetBindingOverrides { get; set; }
         public static Action<string> ClearBindingOverrides { get; set; }
         public static Func<int> GetSelectedControllerRebinding { get; set; }
-        public static Func<int, float> GetDriveActionKeyPercent { get; set; }
-        public static Func<int> GetActionKeyMode { get; set; }
 
         public static string ReadBindingOverrides(bool isOtherControlsAsset) =>
             ReadBindingOverrides(ResolveSelectedGameGuid(), isOtherControlsAsset);
@@ -32,13 +30,6 @@ namespace MoSimCore.Settings
         public static int ReadSelectedControllerRebinding() =>
             GetSelectedControllerRebinding?.Invoke() ?? 0;
 
-        public static float ReadDriveActionKeyPercent(int index) =>
-            Mathf.Clamp01(GetDriveActionKeyPercent?.Invoke(index) ?? 1f);
-
-        public static int ReadActionKeyMode() =>
-            GetActionKeyMode?.Invoke() ?? 0;
-
-        
         public static string SanitizeBindingOverridesJson(string json, out int droppedCount)
         {
             droppedCount = 0;

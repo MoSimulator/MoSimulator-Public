@@ -56,7 +56,7 @@ namespace GameSystems.Settings
         /// Mirrors how SettingsService bootstraps itself.
         /// </summary>
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
-        private static void EnsureInstanceExists()
+        internal static void EnsureInstanceExists()
         {
             if (_instance != null)
             {
@@ -132,6 +132,30 @@ namespace GameSystems.Settings
         /// complete copy exists. Writing straight over it means a crash or a killed process leaves a
         /// truncated file behind, which then fails to parse on the next launch.
         /// </summary>
+        /// <summary>Where the driver at a station last stood, if they ever moved; see <see cref="DriverStationVCam.PlaceDriver"/>.</summary>
+        public bool TryGetDriverStationSpot(string key, out Vector2 offset)
+        {
+            var spot = MatchSettings?.driverStationSpots?.Find(saved => saved.key == key);
+            offset = spot?.offset ?? Vector2.zero;
+            return spot != null;
+        }
+
+        public void RememberDriverStationSpot(string key, Vector2 offset)
+        {
+            if (MatchSettings == null) return;
+
+            MatchSettings.driverStationSpots ??= new List<DriverStationSpot>();
+            var spot = MatchSettings.driverStationSpots.Find(saved => saved.key == key);
+            if (spot == null)
+            {
+                spot = new DriverStationSpot { key = key };
+                MatchSettings.driverStationSpots.Add(spot);
+            }
+
+            spot.offset = offset;
+            SaveSettings();
+        }
+
         public void SaveSettings()
         {
             var settingsPath = Path.Combine(Application.persistentDataPath, "MatchSettings.json");
@@ -220,7 +244,21 @@ namespace GameSystems.Settings
     {
         public GameMode gameMode = GameMode.Singleplayer;
         public List<PlayerSettings> playerSettings = new();
+
+        /// <summary>Where drivers last stood at each driver station, per game.</summary>
+        public List<DriverStationSpot> driverStationSpots = new();
+
         public int settingsVersion = 1;
+    }
+
+    [Serializable]
+    public class DriverStationSpot
+    {
+        /// <summary>The game's year and which of an alliance's stations, the main one (0) or the second (1).</summary>
+        public string key;
+
+        /// <summary>Metres along the station (x) and toward the field (y) from where the scene starts the driver.</summary>
+        public Vector2 offset;
     }
 
     [Serializable]
@@ -254,6 +292,9 @@ namespace GameSystems.Settings
         public Alliance alliance = Alliance.Blue;
         public PlayerDevice device = PlayerDevice.Keyboard;
         public bool deviceUserSet = false;
+
+        /// <summary>The keybind profile this player drives with, blank for the default.</summary>
+        public string bindingProfile = "";
         public CameraMode cameraMode = CameraMode.ThirdPerson;
         public float moveSpeed = 1f;
         public float moveExponent = 2f;

@@ -5,7 +5,6 @@ using MoSimCore.Enums;
 using MoSimCore.Interfaces;
 using MoSimLib;
 using UnityEngine;
-using UnityEngine.SceneManagement;
 using UnityEngine.Serialization;
 
 namespace Games.Reefscape.Scoring.Scorers
@@ -69,12 +68,6 @@ namespace Games.Reefscape.Scoring.Scorers
 
         private void Awake()
         {
-            if (SceneManager.GetActiveScene().name == "MainMenuReefscape")
-            {
-                enabled = false;
-                return;
-            }
-
             _gamePieceParent = GameObject.FindGameObjectWithTag("GamePieceWorld")?.transform;
 
             if (scoreTrigger != null)
@@ -147,7 +140,7 @@ namespace Games.Reefscape.Scoring.Scorers
                 if (gp != null) _gamePieceParent = gp.transform;
             }
 
-            var results = Physics.OverlapBox(center, bounds, rot);
+            var results = PhysicsOverlap.Box(center, bounds, rot);
             var currentIds = new HashSet<int>();
 
             foreach (var result in results)

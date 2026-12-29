@@ -77,10 +77,19 @@ namespace GameSystems.Management
             return $"{ModpackName} v{ModpackVersion} by {AuthorName}";
         }
 
-        public string GetGuid()
+        public virtual string GetGuid()
         {
             var seed = $"{ModpackName}|{AuthorName}|{GameOption}";
             return Utils.CreateDeterministicGuid(seed).ToString();
+        }
+
+        /// <summary>For packs put together at runtime, such as a player's favourites. Asset packs are set up in the inspector.</summary>
+        protected void SetContents(string packName, string author, string packDescription, List<RobotMetadataSO> packRobots)
+        {
+            modpackName = packName;
+            authorName = author;
+            description = packDescription;
+            robots = packRobots;
         }
 
         /// <summary>

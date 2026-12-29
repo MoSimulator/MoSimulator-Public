@@ -8,7 +8,6 @@ using MoSimLib;
 using RobotFramework;
 using System.Collections.Generic;
 using UnityEngine;
-using UnityEngine.SceneManagement;
 
 namespace Games.Reefscape.Scoring.Scorers
 {
@@ -33,12 +32,6 @@ namespace Games.Reefscape.Scoring.Scorers
 
         private void Awake()
         {
-            if (SceneManager.GetActiveScene().name == "MainMenuReefscape")
-            {
-                enabled = false;
-                return;
-            }
-            
             _reef = GetComponentInParent<Reef>();
             if (_reef == null)
             {
@@ -200,7 +193,7 @@ namespace Games.Reefscape.Scoring.Scorers
         {
             var hasCoral = false;
             ReefscapeGamePieceController scoredPiece = null;
-            foreach (var result in Physics.OverlapBox(branch.center,
+            foreach (var result in PhysicsOverlap.Box(branch.center,
                          branch.bounds,
                          branch.rotation))
             {
@@ -212,7 +205,7 @@ namespace Games.Reefscape.Scoring.Scorers
 
                 // A coral propped up by an algae or pressed in by a robot isn't
                 // legitimately scored either — reject anything touching them.
-                if (Physics.CheckBox(result.bounds.center, result.bounds.extents * 1.05f,
+                if (PhysicsOverlap.AnyBox(result.bounds.center, result.bounds.extents * 1.05f,
                         Quaternion.identity, _supportExclusionMask)) continue;
 
                 hasCoral = true;

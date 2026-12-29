@@ -21,6 +21,13 @@
         public string buildHost;
 
         public ModpackEntry modpack;
+
+        /// <summary>
+        /// The pack's robots and where each is in the bundle, written at build time so the game can list them and
+        /// load one alone without opening the whole mod. Empty on mods built before it was added: the game learns
+        /// those by loading the mod once.
+        /// </summary>
+        public ModBundles.RobotSummary[] robots;
     }
 
     [System.Serializable]

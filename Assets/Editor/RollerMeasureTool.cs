@@ -1,4 +1,5 @@
 using UnityEditor.ShortcutManagement;
+using MoSimLib;
 using RobotFramework.Components;
 using UnityEditor;
 using UnityEngine;
@@ -214,7 +215,7 @@ namespace Editor
                 // A roller's trigger must never replace the core measurement when playing.
                 if (collider.GetComponentInParent<InteractionRoller>() != null) continue;
                 if (!Supported(collider)) continue;
-                if (!collider.Raycast(ray, out var hit, Mathf.Infinity) || hit.distance >= distance) continue;
+                if (!PhysicsCast.Ray(collider, ray, Mathf.Infinity, out var hit) || hit.distance >= distance) continue;
                 best = collider;
                 distance = hit.distance;
             }

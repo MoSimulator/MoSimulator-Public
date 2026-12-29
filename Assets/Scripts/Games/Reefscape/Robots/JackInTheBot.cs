@@ -345,8 +345,9 @@ namespace Games.Reefscape.Robots
                 var rayDirection = coralIntakeState.stateTarget.forward;
                 var distance = 0.0254f * 5f;
                 var coralMask = LayerMask.GetMask("Coral");
-                var coralRight = Physics.Raycast(rightIntakeSensor.position, rayDirection, distance, coralMask);
-                var coralLeft = Physics.Raycast(leftIntakeSensor.position, rayDirection, distance, coralMask);
+                var physics = Physics.defaultPhysicsScene;
+                var coralRight = PhysicsCast.AnyRay(physics, rightIntakeSensor.position, rayDirection, distance, coralMask);
+                var coralLeft = PhysicsCast.AnyRay(physics, leftIntakeSensor.position, rayDirection, distance, coralMask);
 
                 if (IntakeAction.IsPressed() && CurrentSetpoint != ReefscapeSetpoints.LowAlgae && CurrentSetpoint != ReefscapeSetpoints.HighAlgae)
                 {

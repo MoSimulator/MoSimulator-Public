@@ -70,7 +70,7 @@ namespace GameSystems.Management
             }
 
             _retainedModBundles.Remove(bundle);
-            bundle.Unload(false);
+            bundle.Unload(true);
         }
 
         /// <summary>
@@ -108,6 +108,29 @@ namespace GameSystems.Management
             }
         }
 
+        /// <summary>Registers a robot loaded without its modpack, as a favourites pack's are.</summary>
+        public void RegisterRobot(RobotMetadataSO robot)
+        {
+            if (robot != null && !LoadedRobots.Contains(robot))
+            {
+                LoadedRobots.Add(robot);
+            }
+        }
+
+        /// <summary>A player's favourites pack, saved as their selection, loads just its own robots.</summary>
+        private IEnumerator LoadSelectedFavoritePacks()
+        {
+            foreach (var guid in GetSelectedModpackGuids())
+            {
+                var pack = RobotFavorites.Find(guid);
+                if (pack != null)
+                {
+                    ReportProgress(1f, $"Loading {pack.name}...");
+                    yield return FavoritePackLoader.Load(pack, null, null);
+                }
+            }
+        }
+
         /// <summary>Registers a loaded modpack and its robots exactly once.</summary>
         public void RegisterModpack(BaseModpackSO modpack)
         {
@@ -126,12 +149,21 @@ namespace GameSystems.Management
                 return;
             }
 
+            var unflipped = 0;
             foreach (var robot in modpack.Robots)
             {
                 if (robot != null && !LoadedRobots.Contains(robot))
                 {
                     LoadedRobots.Add(robot);
+                    unflipped += MirroredColliders.Unflip(robot.RobotPrefab) +
+                                 (robot.AlternateRobots?.Sum(variant => MirroredColliders.Unflip(variant?.RobotPrefab)) ?? 0);
                 }
+            }
+
+            if (unflipped > 0)
+            {
+                Debug.Log($"[Robots] {modpack.ModpackName}: gave {unflipped} mirrored colliders a positive scale (same shape), " +
+                          "so PhysX does not warn on every spawn.");
             }
         }
         
@@ -170,6 +202,7 @@ namespace GameSystems.Management
             }
             
             yield return _modManager.LoadMods(GetSelectedModpackGuids());
+            yield return LoadSelectedFavoritePacks();
 
             EnsureSelectedModpackFallbacks();
             

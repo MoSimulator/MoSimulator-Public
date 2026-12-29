@@ -7,6 +7,7 @@ using GameSystems.Settings;
 using MoSimCore.BaseClasses.GameManagement;
 using MoSimCore.Enums;
 using RobotFramework.Controllers.PidSystems;
+using MoSimLib;
 using UnityEngine;
 
 namespace Games.Rebuilt.FieldScripts
@@ -330,7 +331,7 @@ namespace Games.Rebuilt.FieldScripts
                 {
                     var z = preferred + side * offset;
                     if (z < laneMin || z > laneMax || IsMouthLaneBusy(z)) continue;
-                    if (Physics.CheckCapsule(new Vector3(mouth.x, mouth.y, z), new Vector3(drop.x, drop.y, z),
+                    if (PhysicsOverlap.AnyCapsule(new Vector3(mouth.x, mouth.y, z), new Vector3(drop.x, drop.y, z),
                             FuelRadius, _gamepieceLayer, QueryTriggerInteraction.Collide)) continue;
 
                     laneZ = z;
@@ -477,7 +478,7 @@ namespace Games.Rebuilt.FieldScripts
 
         private Transform FindFuelInZone(BoxCollider zone, Vector3 exit)
         {
-            var results = Physics.OverlapBox(
+            var results = PhysicsOverlap.Box(
                 zone.bounds.center,
                 zone.bounds.extents,
                 Quaternion.identity,
@@ -512,7 +513,7 @@ namespace Games.Rebuilt.FieldScripts
 
         private int CountFuelInZone(BoxCollider zone)
         {
-            var results = Physics.OverlapBox(
+            var results = PhysicsOverlap.Box(
                 zone.bounds.center,
                 zone.bounds.extents,
                 Quaternion.identity,
@@ -542,7 +543,7 @@ namespace Games.Rebuilt.FieldScripts
         private void WakeUpChuteBalls()
         {
             var bounds = chuteCollider.bounds;
-            var hits = Physics.OverlapBox(bounds.center, bounds.extents, Quaternion.identity, _gamepieceLayer,
+            var hits = PhysicsOverlap.Box(bounds.center, bounds.extents, Quaternion.identity, _gamepieceLayer,
                 QueryTriggerInteraction.Collide);
             foreach (var col in hits)
             {

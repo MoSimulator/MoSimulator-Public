@@ -12,6 +12,7 @@ using Unity.Collections;
 using Unity.Mathematics;
 using UnityEngine;
 using UnityEngine.Audio;
+using UnityEngine.Serialization;
 
 namespace RobotFramework.Components
 {
@@ -93,11 +94,24 @@ namespace RobotFramework.Components
 
         [Tooltip("Coulomb mu for the cap above. Urethane on foam/rubber is genuinely >1.5; this is also " +
                  "absorbing the fact that the contact patch is modelled as a single point, so values well " +
-                 "above textbook are expected. Unused unless frictionCoupledToNormal is on.")]
+                 "above textbook are expected. Used by frictionCoupledToNormal and by stiction; unused when " +
+                 "both are off.")]
         [SerializeField, Range(0.1f, 20f)] private float frictionCoefficient = 3f;
+
+        [Tooltip("Static friction. Fraction of a stuck contact's accumulated slip recovered each step, which " +
+                 "is what lets a stopped roller hold a pinched piece instead of letting it creep out. Bounded by " +
+                 "frictionCoefficient * normal force, so a pinch holds and a graze does not. 0 is off - leave it " +
+                 "there for idlers and dead rollers. Keep at or below 0.5 where two rollers pinch one piece.")]
+        [SerializeField, Range(0f, 1f)] private float stiction;
 
         [SerializeField] private bool oppositeReaction = true;
         [SerializeField] private LayerMask ignoreLayers;
+        private enum OverlapReuseMode { MotorDefault, Enabled, Disabled }
+
+        [SerializeField, FormerlySerializedAs("reuseOverlapForOneTick"),
+            Tooltip("Motor Default enables one-tick overlap reuse for Tiny, Small, Medium, and Full Size capsule rollers. " +
+                "Contact geometry is recalculated, but a new candidate can be detected one tick late. Belts always query fresh.")]
+        private OverlapReuseMode overlapReuse;
 
         [Header("Motor Constraints")] [SerializeField]
         private RollerMotor motor;
@@ -220,6 +234,17 @@ namespace RobotFramework.Components
 
         private NativeArray<RbSnapshot>    _rbSnapshots;
         private NativeArray<ImpulseResult> _impulseResults;
+        private NativeArray<StickState>    _stickStates;
+
+        // Keyed by instance ID, not by reference: this outlives individual
+        // contacts and must not keep a destroyed game piece alive.
+        private readonly Dictionary<int, StickState> _stickPatches = new(8);
+        private static readonly List<int> StalePatchKeys = new(8);
+
+        // Counts solves rather than using the tick StepContacts threads through,
+        // which is null when no InteractionRollerQueries instance exists. Never
+        // 0, so a default LastTick reads as "no patch".
+        private uint _stickTick = 1;
 
         // Audio smoothing state. Previously round-tripped through a scheduled
         // IJob, which cost a scheduler sync per frame to run two lerps and
@@ -227,12 +252,63 @@ namespace RobotFramework.Components
         // AudioSource. Burst direct call does the same math inline.
         private float _smoothedPitch  = 1f;
         private float _smoothedVolume;
+        private Transform[] _modelTransforms;
 
         private Collider[] _overlapBuffer = new Collider[64];
+        internal const int ReusedOverlap = -2;
+        private TickReuse<CapsuleOverlap> _overlapReuse;
+#if UNITY_EDITOR
+        private int _lastOverlapCount;
+#endif
+        private Vector3 _overlapPosition;
+        private Quaternion _overlapRotation;
+        private Vector3 _overlapRight;
+        private Vector3 _overlapStart;
+        private Vector3 _overlapEnd;
 
         private Vector3 _halfExtents;
         private float   _mRadius;
         private float   _mLength;
+
+        private readonly struct CapsuleOverlap
+        {
+            public readonly PhysicsScene Scene;
+            public readonly Vector3 Start, End;
+            public readonly float Radius;
+            public readonly int Layers, Count;
+
+            public CapsuleOverlap(PhysicsScene scene, Vector3 start, Vector3 end, float radius, int layers, int count)
+            {
+                Scene = scene;
+                Start = start;
+                End = end;
+                Radius = radius;
+                Layers = layers;
+                Count = count;
+            }
+        }
+
+        /// <summary>Allows one-tick overlap candidate reuse for a capsule roller.</summary>
+        public bool ReuseOverlapForOneTick
+        {
+            get => overlapReuse switch
+            {
+                OverlapReuseMode.Enabled => true,
+                OverlapReuseMode.MotorDefault => motor is RollerMotor.Tiny or RollerMotor.Small or
+                    RollerMotor.Medium or RollerMotor.FullSize,
+                _ => false,
+            };
+            set
+            {
+                var mode = value ? OverlapReuseMode.Enabled : OverlapReuseMode.Disabled;
+                if (overlapReuse == mode) return;
+                overlapReuse = mode;
+                _overlapReuse.Invalidate();
+            }
+        }
+
+        /// <summary>Forces a fresh overlap after an external discontinuity such as a teleport.</summary>
+        public void InvalidateOverlapReuse() => _overlapReuse.Invalidate();
 
         private void Start()
         {
@@ -296,6 +372,9 @@ namespace RobotFramework.Components
         public bool EnforceUnitWorldScale()
         {
             Transform t = transform;
+            // Runs every FixedUpdate and LateUpdate; the scale is almost always
+            // already correct, so answer that with a single native read.
+            if ((t.lossyScale - Vector3.one).sqrMagnitude < 0.0000000001f) return false;
             Vector3 original = t.localScale;
             for (int iteration = 0; iteration < 4; iteration++)
             {
@@ -323,6 +402,8 @@ namespace RobotFramework.Components
         private void LateUpdate() => EnforceUnitWorldScale();
         private void OnDisable()
         {
+            _overlapReuse.Invalidate();
+            _stickPatches.Clear();
             ReleaseBuffers();
 #if UNITY_EDITOR
             _trajectoryState = null;
@@ -335,6 +416,7 @@ namespace RobotFramework.Components
             if (_rbSnapshots.IsCreated) return;
             _rbSnapshots     = new NativeArray<RbSnapshot>(MaxContacts, Allocator.Persistent);
             _impulseResults  = new NativeArray<ImpulseResult>(MaxContacts, Allocator.Persistent);
+            _stickStates     = new NativeArray<StickState>(MaxContacts, Allocator.Persistent);
             _bodyReferences  = new Rigidbody[MaxContacts];
         }
 
@@ -344,6 +426,7 @@ namespace RobotFramework.Components
             // direct call, so nothing can still be reading these.
             if (_rbSnapshots.IsCreated)    _rbSnapshots.Dispose();
             if (_impulseResults.IsCreated) _impulseResults.Dispose();
+            if (_stickStates.IsCreated)    _stickStates.Dispose();
         }
 
         // ── Public API ────────────────────────────────────────────────────────
@@ -439,10 +522,28 @@ namespace RobotFramework.Components
         // ── Update ────────────────────────────────────────────────────────────
         private void Update()
         {
-            if (models?.Length > 0)
+            // A zero-angle Rotate still dirties the transform hierarchy, so idle
+            // rollers skip their models entirely.
+            if (_rotationalVelocity != 0f && models is { Length: > 0 })
             {
-                foreach (var model in models) {
-                    model.GetModel().transform.Rotate(model.GetRotationalAxis(), model.GetMp() * (model.IsReversed() ? -1 : 1) * _rotationalVelocity * Mathf.Rad2Deg * Time.deltaTime);
+                if (_modelTransforms == null || _modelTransforms.Length != models.Length)
+                {
+                    _modelTransforms = new Transform[models.Length];
+                    // A model a robot was built without stays null and is skipped, rather than throwing every frame.
+                    for (int i = 0; i < models.Length; i++)
+                    {
+                        var model = models[i]?.GetModel();
+                        _modelTransforms[i] = model ? model.transform : null;
+                    }
+                }
+
+                float degrees = _rotationalVelocity * Mathf.Rad2Deg * Time.deltaTime;
+                for (int i = 0; i < models.Length; i++)
+                {
+                    var model = models[i];
+                    if (!_modelTransforms[i]) continue;
+                    _modelTransforms[i].Rotate(model.GetRotationalAxis(),
+                        model.GetMp() * (model.IsReversed() ? -1 : 1) * degrees);
                 }
             }
 
@@ -450,16 +551,19 @@ namespace RobotFramework.Components
 
             float audioRpm = negativeRangeAudio ? math.abs(realRpm) : math.max(realRpm, 0f);
 
+            bool playing = _audioSource.isPlaying;
             if (BaseGameManager.Instance is null || BaseGameManager.Instance.RobotState == RobotState.Disabled ||
-                (audioRpm <= 5 && _audioSource.isPlaying))
+                audioRpm <= 5)
             {
-                _audioSource.Stop();
+                if (playing) _audioSource.Stop();
+                playing = false;
             }
-            else if (audioRpm > 5 && !_audioSource.isPlaying)
+            else if (!playing)
             {
                 if (_audioSource.clip != null)
                     _audioSource.time = UnityEngine.Random.Range(0f, _audioSource.clip.length);
                 _audioSource.Play();
+                playing = true;
             }
 
             var timestep = Mathf.Clamp(Time.time - _lastTime, 0.001f, 10000f);
@@ -472,6 +576,9 @@ namespace RobotFramework.Components
                 audioPitchSmoothSpeed, audioVolumeSmoothSpeed,
                 ref _smoothedPitch, ref _smoothedVolume);
 
+            // Smoothing keeps running so a restart ramps from the right place,
+            // but a stopped source has nothing to hear the native setters.
+            if (!playing) return;
             _audioSource.pitch  = _smoothedPitch * playbackSpeed;
             _audioSource.volume = _smoothedVolume;
         }
@@ -480,8 +587,88 @@ namespace RobotFramework.Components
         private void FixedUpdate()
         {
             EnforceUnitWorldScale();
+            if (!InteractionRollerQueries.Enqueue(this))
+                StepContacts(Physics.defaultPhysicsScene, null, -1);
+        }
+
+        internal bool CanCollectOverlap => isActiveAndEnabled && _selfRb;
+
+        internal bool CanReuseOverlap(PhysicsScene scene, uint tick)
+        {
+            // Keep refreshes on the same phase so opted-in rollers can share one batch.
+            if (useBeltMode || (tick & 1u) == 0u || !ReuseOverlapForOneTick ||
+                !_overlapReuse.TryReuse(tick, out var previous) ||
+                !scene.Equals(previous.Scene) || previous.Layers != _layerMask || previous.Radius != _mRadius)
+                return false;
+
+            CaptureOverlapPose();
+            float movement = _mRadius * 0.5f;
+            float movementSquared = movement * movement;
+            return (_overlapStart - previous.Start).sqrMagnitude <= movementSquared &&
+                (_overlapEnd - previous.End).sqrMagnitude <= movementSquared;
+        }
+
+        internal int QueueOverlap(PhysicsScene scene, PhysicsOverlapBatch batch)
+        {
+            CaptureOverlapPose();
+            var query = new QueryParameters(_layerMask, false, QueryTriggerInteraction.Ignore, false);
+            return useBeltMode
+                ? batch.AddBox(scene, _overlapPosition, _halfExtents, _overlapRotation, query)
+                : batch.AddCapsule(scene, _overlapStart, _overlapEnd, _mRadius, query);
+        }
+
+        private void CaptureOverlapPose()
+        {
+            transform.GetPositionAndRotation(out _overlapPosition, out _overlapRotation);
+            _overlapRight = _overlapRotation * Vector3.right;
+            if (useBeltMode) return;
+            Vector3 offset = _overlapRight * Mathf.Max(0f, _mLength * 0.5f - _mRadius);
+            _overlapStart = _overlapPosition - offset;
+            _overlapEnd = _overlapPosition + offset;
+        }
+
+        internal int ReadOverlap(PhysicsScene scene, PhysicsOverlapBatch batch, int query) =>
+            ReadOverlapForTick(scene, batch, query, null);
+
+        private int ReadOverlapForTick(PhysicsScene scene, PhysicsOverlapBatch batch, int query, uint? tick)
+        {
+            if (query == ReusedOverlap && tick.HasValue && _overlapReuse.TryReuse(tick.Value, out var cached))
+                return cached.Count;
+            if (query < 0) CaptureOverlapPose();
 #if UNITY_EDITOR
-            int contactCount = SimulateContacts();
+            if (InteractionRollerQueries.ReuseCandidatesForBenchmark && !tick.HasValue) return _lastOverlapCount;
+#endif
+            if (query >= 0)
+            {
+                int count = batch.CopyHits(query, _overlapBuffer);
+                if (count >= 0) return RememberOverlapCount(scene, tick, count);
+                // Use the original buffer and native traversal when a batch slot may be full.
+            }
+
+            return RememberOverlapCount(scene, tick, useBeltMode
+                ? PhysicsOverlap.Box(scene, _overlapPosition, _halfExtents, _overlapBuffer, _overlapRotation,
+                    _layerMask, QueryTriggerInteraction.Ignore)
+                : PhysicsOverlap.Capsule(scene, _overlapStart, _overlapEnd, _mRadius, _overlapBuffer,
+                    _layerMask, QueryTriggerInteraction.Ignore));
+        }
+
+        private int RememberOverlapCount(PhysicsScene scene, uint? tick, int count)
+        {
+            if (tick.HasValue && (tick.Value & 1u) == 0u && !useBeltMode &&
+                ReuseOverlapForOneTick && count < _overlapBuffer.Length)
+                _overlapReuse.Store(tick.Value, new CapsuleOverlap(scene, _overlapStart, _overlapEnd, _mRadius, _layerMask, count));
+            else
+                _overlapReuse.Invalidate();
+#if UNITY_EDITOR
+            _lastOverlapCount = count;
+#endif
+            return count;
+        }
+
+        internal void StepContacts(PhysicsScene scene, PhysicsOverlapBatch batch, int query, uint? tick = null)
+        {
+#if UNITY_EDITOR
+            int contactCount = SimulateContacts(scene, batch, query, tick);
             if (trajectoryTracer)
             {
                 var state = _trajectoryState ??= new TrajectoryState();
@@ -498,11 +685,19 @@ namespace RobotFramework.Components
                 _trajectoryState = null;
             }
 #else
-            SimulateContacts();
+            SimulateContacts(scene, batch, query, tick);
 #endif
         }
 
-        private int SimulateContacts()
+        private float3 BeltNearest(float3 pos, float3 right, float3 fwd, float3 p)
+        {
+            float3 d = p - pos;
+            float a = math.clamp(math.dot(d, right), -_halfExtents.x, _halfExtents.x);
+            float b = math.clamp(math.dot(d, fwd), -_halfExtents.z, _halfExtents.z);
+            return pos + right * a + fwd * b;
+        }
+
+        private int SimulateContacts(PhysicsScene scene, PhysicsOverlapBatch batch, int query, uint? tick)
         {
             if (BaseGameManager.Instance is null || BaseGameManager.Instance.RobotState == RobotState.Disabled)
                 _overrideRpm = 0;
@@ -524,29 +719,11 @@ namespace RobotFramework.Components
 
             realRpm = _rotationalVelocity / (2f * Mathf.PI / 60f);
 
-            Transform  cachedTransform = transform;
-            Vector3    position        = cachedTransform.position;
-            Vector3    right           = cachedTransform.right;
+            // Skip 0 on wrap: a default StickState reads as "no patch" by having
+            // a LastTick no live tick can match.
+            if (unchecked(++_stickTick) == 0u) _stickTick = 1u;
 
-            // ── Overlap query ─────────────────────────────────────────────────
-            Vector3 axisDirection = right;
-            Vector3 p0 = Vector3.zero, p1 = Vector3.zero;
-            int hitCount;
-
-            if (useBeltMode)
-            {
-                hitCount = Physics.OverlapBoxNonAlloc(
-                    position, _halfExtents, _overlapBuffer,
-                    cachedTransform.rotation, _layerMask, QueryTriggerInteraction.Ignore);
-            }
-            else
-            {
-                float internalSideLength = Mathf.Max(0, _mLength * 0.5f - _mRadius);
-                p0 = position - axisDirection * internalSideLength;
-                p1 = position + axisDirection * internalSideLength;
-                hitCount = Physics.OverlapCapsuleNonAlloc(
-                    p0, p1, _mRadius, _overlapBuffer, _layerMask, QueryTriggerInteraction.Ignore);
-            }
+            int hitCount = ReadOverlapForTick(scene, batch, query, tick);
 
             // ── Snapshot gather ───────────────────────────────────────────────
             _candidates.Clear();
@@ -554,11 +731,12 @@ namespace RobotFramework.Components
                 _candidateIndices.Clear();
             if (hitCount == 0) return 0;
 
-            var rollerPos   = position;
-            var rollerRight = right;
-            var rollerUp    = cachedTransform.up;
+            var rollerPos   = _overlapPosition;
+            var rollerRight = _overlapRight;
+            var rollerUp    = _overlapRotation * Vector3.up;
 
             bool indexedCandidates = false;
+            bool reusedOverlap = query == ReusedOverlap;
 
             // One contact per rigidbody, and it has to be the *deepest* one. A
             // compound-collider game piece produces several hits here and
@@ -574,8 +752,9 @@ namespace RobotFramework.Components
             for (int i = 0; i < hitCount; i++)
             {
                 var col      = _overlapBuffer[i];
+                if (reusedOverlap && !col) continue;
                 var targetRb = col.attachedRigidbody;
-                if (!targetRb || targetRb == _selfRb) continue;
+                if (!targetRb || ReferenceEquals(targetRb, _selfRb)) continue;
 
                 // A body that cannot respond to a contact impulse must not be
                 // given one. AddForceAtPosition is silently dropped for it, but
@@ -592,6 +771,12 @@ namespace RobotFramework.Components
                 // NetSolver.ProcessDeferredImpulses guards its own
                 // action/reaction pair the same way.
                 if (targetRb.isKinematic || !targetRb.detectCollisions) continue;
+                if (reusedOverlap)
+                {
+                    var target = col.gameObject;
+                    if (!col.enabled || col.isTrigger || !target.activeInHierarchy ||
+                        (_layerMask & (1 << target.layer)) == 0) continue;
+                }
 
                 // Probe from the collider's own bounds centre, not the rigidbody's
                 // centre of mass. On a compound body the COM can sit far from the
@@ -599,8 +784,8 @@ namespace RobotFramework.Components
                 // can sit far from the touching end — which aimed the axis probe,
                 // and therefore ClosestPoint, at the wrong place along the roller.
                 float3 axisNearest = useBeltMode
-                    ? rollerPos
-                    : ClosestPointOnSegment(p0, p1, col.bounds.center);
+                    ? BeltNearest(rollerPos, rollerRight, (float3)(_overlapRotation * Vector3.forward), col.bounds.center)
+                    : ClosestPointOnSegment(_overlapStart, _overlapEnd, col.bounds.center);
 
                 // Measured with the same metric the solver uses for currentDist,
                 // so "deepest here" and "deepest in SolveOne" cannot disagree.
@@ -745,6 +930,8 @@ namespace RobotFramework.Components
                 CompressionDamping   = compressionDamping,
                 ScrubPercent         = scrubForces,
                 MotorSlipResponse    = math.max(motorSlipResponse, 0.01f),
+                Stiction             = math.saturate(stiction),
+                Tick                 = _stickTick,
                 FrictionCoefficient  = math.max(frictionCoefficient, 0f),
                 FrictionCoupledToNormal = frictionCoupledToNormal,
                 UseBeltMode          = useBeltMode,
@@ -761,7 +948,14 @@ namespace RobotFramework.Components
                 Dt                  = Time.fixedDeltaTime,
             };
 
-            RollerSolver.SolveContacts(solverParams, frame, _rbSnapshots, _impulseResults, snapshotCount);
+            // The distance sort reassigns slot indices every tick, so patches are
+            // keyed by body and reseated here rather than living in the array.
+            LoadStickPatches(snapshotCount);
+
+            RollerSolver.SolveContacts(solverParams, frame, _rbSnapshots, _impulseResults, _stickStates,
+                snapshotCount);
+
+            StoreStickPatches(snapshotCount);
 
             for (int i = 0; i < snapshotCount; i++)
             {
@@ -780,6 +974,58 @@ namespace RobotFramework.Components
                     _resolverKey, _resolverId, i);
             }
             return snapshotCount;
+        }
+
+        /// <summary>Seats each slot's patch from the store, cleared for a body new to contact.</summary>
+        private void LoadStickPatches(int snapshotCount)
+        {
+            if (stiction <= 0f)
+            {
+                // Dropped, so turning stiction off mid-session cannot resume from
+                // drift measured before.
+                if (_stickPatches.Count != 0) _stickPatches.Clear();
+                return;
+            }
+
+            for (int i = 0; i < snapshotCount; i++)
+            {
+                var body = _bodyReferences[i];
+                _stickStates[i] = body && _stickPatches.TryGetValue(body.GetInstanceID(), out var patch)
+                    ? patch
+                    : default;
+            }
+        }
+
+        /// <summary>
+        /// Returns this tick's patches to the store and drops the rest: an unstamped patch belongs to
+        /// an ended contact, and would hand stale drift to the next piece to touch this roller.
+        /// </summary>
+        private void StoreStickPatches(int snapshotCount)
+        {
+            if (stiction <= 0f) return;
+
+            int written = 0;
+            for (int i = 0; i < snapshotCount; i++)
+            {
+                var body = _bodyReferences[i];
+                if (!body) continue;
+                var patch = _stickStates[i];
+                if (patch.LastTick != _stickTick) continue;
+                _stickPatches[body.GetInstanceID()] = patch;
+                written++;
+            }
+
+            // Usually nothing to drop, and then no enumeration. Counted, not
+            // compared against snapshotCount, which one body leaving as another
+            // arrives leaves equal with a stale patch still stored.
+            if (_stickPatches.Count == written) return;
+
+            StalePatchKeys.Clear();
+            foreach (var entry in _stickPatches)
+                if (entry.Value.LastTick != _stickTick) StalePatchKeys.Add(entry.Key);
+            for (int i = 0; i < StalePatchKeys.Count; i++)
+                _stickPatches.Remove(StalePatchKeys[i]);
+            StalePatchKeys.Clear();
         }
 
         // ── Gizmos ────────────────────────────────────────────────────────────
@@ -1143,18 +1389,12 @@ namespace RobotFramework.Components
         /// <summary>
         /// Inverse mass and world-space inverse inertia tensor, the two quantities an
         /// impulse solver needs to know how a body responds to an off-centre impulse.
-        /// Kinematic bodies get zeroes, which makes them infinitely heavy.
+        /// The gather has already rejected kinematic bodies, so that is not re-read here.
         /// </summary>
         private static void GetInverseMassProperties(Rigidbody rb, out float invMass, out float3x3 invInertiaWorld)
         {
-            if (rb.isKinematic)
-            {
-                invMass         = 0f;
-                invInertiaWorld = float3x3.zero;
-                return;
-            }
-
-            invMass = rb.mass > 1e-9f ? 1f / rb.mass : 0f;
+            float mass = rb.mass;
+            invMass = mass > 1e-9f ? 1f / mass : 0f;
 
             var it      = rb.inertiaTensor;
             var invDiag = new float3(
@@ -1166,11 +1406,9 @@ namespace RobotFramework.Components
             // rotate it out to world: I⁻¹_world = R · diag(1/I) · Rᵀ
             var q = rb.rotation * rb.inertiaTensorRotation;
             var r = new float3x3(new quaternion(q.x, q.y, q.z, q.w));
-            var s = new float3x3(invDiag.x, 0f, 0f,
-                                 0f, invDiag.y, 0f,
-                                 0f, 0f, invDiag.z);
-
-            invInertiaWorld = math.mul(math.mul(r, s), math.transpose(r));
+            // Multiplying by a diagonal matrix scales the columns independently.
+            var scaled = new float3x3(r.c0 * invDiag.x, r.c1 * invDiag.y, r.c2 * invDiag.z);
+            invInertiaWorld = math.mul(scaled, math.transpose(r));
         }
 
         private void CreateSolidCollider()
@@ -1258,6 +1496,17 @@ namespace RobotFramework.Components
         }
 
         /// <summary>
+        /// How far a contact has slid tangentially since it stuck, carried across ticks.
+        /// World space, re-projected onto the tangent plane each tick.
+        /// </summary>
+        private struct StickState
+        {
+            public float3 Displacement;
+            /// <summary>Solve on which this patch was last written; 0 means no patch.</summary>
+            public uint   LastTick;
+        }
+
+        /// <summary>
         /// Tuning constants. Stable for the lifetime of the roller.
         ///
         /// The bools carry [MarshalAs(UnmanagedType.U1)] because this struct is
@@ -1276,6 +1525,8 @@ namespace RobotFramework.Components
             public float ScrubPercent;
             public float MotorSlipResponse;
             public float FrictionCoefficient;
+            public float Stiction;
+            public uint  Tick;
             [MarshalAs(UnmanagedType.U1)] public bool FrictionCoupledToNormal;
             [MarshalAs(UnmanagedType.U1)] public bool UseBeltMode;
         }
@@ -1317,13 +1568,21 @@ namespace RobotFramework.Components
                 in RollerParams p, in RollerFrame f,
                 in NativeArray<RbSnapshot> snapshots,
                 in NativeArray<ImpulseResult> results,
+                in NativeArray<StickState> stickStates,
                 int count)
             {
                 var snaps = snapshots;
                 var output = results;
+                // Read-modify-write, unlike the other two: a patch has to
+                // survive the tick.
+                var sticks = stickStates;
 
                 for (int i = 0; i < count; i++)
-                    output[i] = SolveOne(p, f, snaps[i], i);
+                {
+                    var stick = sticks[i];
+                    output[i] = SolveOne(p, f, snaps[i], i, ref stick);
+                    sticks[i] = stick;
+                }
             }
 
             [BurstCompile]
@@ -1349,11 +1608,11 @@ namespace RobotFramework.Components
             {
                 if (useBelt)
                 {
-                    float3 toContact = snap.ClosestPoint - frame.RollerPos;
+                    float3 toContact = snap.ClosestPoint - snap.AxisNearest;
                     float side = math.dot(toContact, frame.RollerUp);
                     distance = math.abs(side);
                     if (math.abs(side) < 0.0001f)
-                        side = math.dot(snap.WorldCOM - frame.RollerPos, frame.RollerUp);
+                        side = math.dot(snap.WorldCOM - snap.AxisNearest, frame.RollerUp);
                     normal = frame.RollerUp * (side < 0f ? -1f : 1f);
                 }
                 else
@@ -1375,7 +1634,8 @@ namespace RobotFramework.Components
                 }
             }
 
-            private static ImpulseResult SolveOne(in RollerParams P, in RollerFrame F, in RbSnapshot snap, int slot)
+            private static ImpulseResult SolveOne(in RollerParams P, in RollerFrame F, in RbSnapshot snap, int slot,
+                ref StickState stick)
             {
                 var    noContact    = new ImpulseResult { BodySlot = -1 };
                 float3 contactPoint = snap.ClosestPoint;
@@ -1383,7 +1643,11 @@ namespace RobotFramework.Components
                 // ── Normal & penetration depth ────────────────────────────────
                 ContactGeometry(P.UseBeltMode, F, snap, out var normal, out var currentDist);
 
-                if (currentDist >= P.MRadius) return noContact;
+                if (currentDist >= P.MRadius)
+                {
+                    stick = default;
+                    return noContact;
+                }
 
                 // ── Relative velocity ─────────────────────────────────────────
                 var    radiusVector    = normal * P.MRadius;
@@ -1423,11 +1687,37 @@ namespace RobotFramework.Components
                     float3 longitudinalVel   = tangentialVel - lateralVel;
 
                     float slipSpeed = math.length(longitudinalVel);
+
+                    // 3. Motor torque/speed curve. A motor makes stall torque when its
+                    //    shaft is held still and nothing at free speed; the commanded
+                    //    rpm is the free speed of the geared assembly, so the torque
+                    //    available at the contact falls off linearly as the slip
+                    //    closes. Back-driven — piece moving faster than the surface —
+                    //    the same curve brakes it, which is what pulls an overspeeding
+                    //    piece back down to the roller's speed instead of coasting.
+                    //    A stopped roller (tip speed 0) holds full stall torque.
+                    //
+                    //    The falloff is compressed into the last MotorSlipResponse of
+                    //    the surface speed rather than spanning all of it. Ramping over
+                    //    the full range is only correct for a bare motor: it leaves the
+                    //    roller delivering ~20% of stall once a piece is within 20% of
+                    //    surface speed, so the match converges asymptotically and never
+                    //    completes in the contact time one roller in a line actually
+                    //    gets. Real rollers are flywheeled and hold near stall through
+                    //    the whole contact; that inertia isn't simulated here, so the
+                    //    curve stands in for it.
+                    //
+                    //    Hoisted above the slip test so stiction can bound itself by
+                    //    the same figure: it must not hold more than the shaft behind it.
+                    float tipSpeed     = math.abs(P.RotationalVelocity) * P.MRadius;
+                    float slipRatio    = tipSpeed > 1e-4f ? slipSpeed / (tipSpeed * P.MotorSlipResponse) : 1f;
+                    float motorImpulse = (P.MaxStallTorque / P.MRadius) * math.saturate(slipRatio) * F.Dt;
+
                     if (slipSpeed > 1e-5f)
                     {
                         float3 slipDir = longitudinalVel / slipSpeed;
 
-                        // 3. Effective mass along the slip direction. The impulse lands off
+                        // 4. Effective mass along the slip direction. The impulse lands off
                         //    the piece's centre of mass, so part of it becomes spin rather
                         //    than linear motion; the angular term accounts for that. Using
                         //    the plain linear mass overstates what it takes to close the
@@ -1440,28 +1730,6 @@ namespace RobotFramework.Components
                             // Impulse that would exactly match the contact point to the
                             // wheel surface in a single step.
                             float matchImpulse = slipSpeed / k;
-
-                            // 4. Motor torque/speed curve. A motor makes stall torque when its
-                            //    shaft is held still and nothing at free speed; the commanded
-                            //    rpm is the free speed of the geared assembly, so the torque
-                            //    available at the contact falls off linearly as the slip
-                            //    closes. Back-driven — piece moving faster than the surface —
-                            //    the same curve brakes it, which is what pulls an overspeeding
-                            //    piece back down to the roller's speed instead of coasting.
-                            //    A stopped roller (tip speed 0) holds full stall torque.
-                            //
-                            //    The falloff is compressed into the last MotorSlipResponse of
-                            //    the surface speed rather than spanning all of it. Ramping over
-                            //    the full range is only correct for a bare motor: it leaves the
-                            //    roller delivering ~20% of stall once a piece is within 20% of
-                            //    surface speed, so the match converges asymptotically and never
-                            //    completes in the contact time one roller in a line actually
-                            //    gets. Real rollers are flywheeled and hold near stall through
-                            //    the whole contact; that inertia isn't simulated here, so the
-                            //    curve stands in for it.
-                            float tipSpeed     = math.abs(P.RotationalVelocity) * P.MRadius;
-                            float slipRatio    = tipSpeed > 1e-4f ? slipSpeed / (tipSpeed * P.MotorSlipResponse) : 1f;
-                            float motorImpulse = (P.MaxStallTorque / P.MRadius) * math.saturate(slipRatio) * F.Dt;
 
                             // Never push past the match: the motor may not overshoot the surface speed.
                             float impulseMag = math.min(matchImpulse, motorImpulse);
@@ -1539,6 +1807,54 @@ namespace RobotFramework.Components
                             frictionImpulse -= lateralDir *
                                 (absLateral / kLat * math.saturate(P.ScrubPercent * 0.01f));
                     }
+
+                    // 7. Stiction. The channels above cancel only the slip they
+                    //    measured, so neither resists a load re-applied every step:
+                    //    gravity lands in Simulate, after this impulse, and a piece
+                    //    pinned by a stopped roller creeps out at g * Dt - 4.4 cm/s
+                    //    here - at any stall torque. Carrying the drift holds any
+                    //    sustained load without naming it. Branched, so a roller at
+                    //    Stiction 0 comes out with the bits it used to.
+                    if (P.Stiction > 0f)
+                    {
+                        // A stable basis: slipDir flips through zero slip, and the
+                        // patch must mean the same thing each tick.
+                        float3 longDir = math.normalizesafe(math.cross(F.RollerRight, normal), float3.zero);
+
+                        // No rolling direction to hold on, and recomposing against
+                        // a zero basis would discard the motored channel.
+                        if (math.lengthsq(longDir) > 0.5f)
+                        {
+                            // The tangent plane turns with the contact; an unstripped
+                            // normal component rotates back in later as false drift.
+                            stick.Displacement -= math.dot(stick.Displacement, normal) * normal;
+
+                            // Sharing the motored channel's cap confines this one to
+                            // contacts where the slip-cancelling term was binding - the
+                            // only ones that cannot hold. Lateral is unmotored, and
+                            // scales with ScrubPercent so scrub-off rollers stay slippy.
+                            float coulomb = P.FrictionCoefficient * normalForce * F.Dt;
+                            float longCap = math.min(coulomb, motorImpulse);
+                            float latCap  = coulomb * math.saturate(P.ScrubPercent * 0.01f);
+
+                            float longStick = StickImpulse(P, F, snap, contactPoint, longDir,
+                                tangentialVel, longCap, ref stick.Displacement);
+                            float latStick  = StickImpulse(P, F, snap, contactPoint, F.RollerRight,
+                                tangentialVel, latCap, ref stick.Displacement);
+
+                            // Whichever is more capable per axis, never the sum: both
+                            // carry the same velocity term. Lossless, since the motored
+                            // channel acts along longDir and scrub along RollerRight.
+                            float longHave = math.dot(frictionImpulse, longDir);
+                            float latHave  = math.dot(frictionImpulse, F.RollerRight);
+
+                            frictionImpulse =
+                                longDir * math.select(longHave, longStick, math.abs(longStick) > math.abs(longHave)) +
+                                F.RollerRight * math.select(latHave, latStick, math.abs(latStick) > math.abs(latHave));
+
+                            stick.LastTick = P.Tick;
+                        }
+                    }
                 }
 
                 return new ImpulseResult
@@ -1576,6 +1892,47 @@ namespace RobotFramework.Components
             /// same wherever it is mounted. The reaction is still applied to the mount; what the
             /// mount then does with it is the joint solver's business, not this function's.
             /// </remarks>
+            /// <summary>
+            /// Advances one axis of a stiction patch, returning the impulse that cancels its slip and
+            /// recovers <c>Stiction</c> of its drift. Rewrites only this axis of the patch.
+            /// Clamped to what <paramref name="cap"/> can still correct, or a patch would wind up
+            /// through a slide and discharge the lot as one kick when the contact sticks.
+            /// </summary>
+            private static float StickImpulse(in RollerParams P, in RollerFrame F, in RbSnapshot snap,
+                float3 contactPoint, float3 axis, float3 tangentialVel, float cap,
+                ref float3 displacement)
+            {
+                // No budget, no patch: a contact that loses its normal force
+                // must not bank drift and spend it when the squish returns.
+                float k = cap > 0f ? InvEffectiveMass(snap, contactPoint, axis) : 0f;
+                if (k <= 1e-9f)
+                {
+                    displacement -= math.dot(displacement, axis) * axis;
+                    return 0f;
+                }
+
+                float speed = math.dot(tangentialVel, axis);
+                float drift = math.dot(displacement, axis) + speed * F.Dt;
+
+                // Dividing the drift by Dt makes Stiction a true fraction,
+                // independent of the timestep.
+                float error   = speed + P.Stiction / F.Dt * drift;
+                float impulse = -error / k;
+
+                if (math.abs(impulse) > cap)
+                {
+                    impulse = -math.sign(error) * cap;
+
+                    // The largest drift this cap could still correct, never more
+                    // than the patch held, and zero once slip alone outruns it.
+                    float reachable = (math.sign(error) * cap * k - speed) * (F.Dt / P.Stiction);
+                    drift = math.clamp(reachable, math.min(0f, drift), math.max(0f, drift));
+                }
+
+                displacement += axis * (drift - math.dot(displacement, axis));
+                return impulse;
+            }
+
             private static float InvEffectiveMass(in RbSnapshot snap, float3 contactPoint, float3 dir)
             {
                 float3 r     = contactPoint - snap.WorldCOM;

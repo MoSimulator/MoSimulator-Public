@@ -28,7 +28,8 @@ public class RollerThunker : MonoBehaviour
 
     private void OnTriggerEnter(Collider other)
     {
-        if (!IsGamePiece(other) || (_useRoller && Mathf.Abs(_roller.realRpm) < 0.1f)) return;
+        // Unity sends trigger events to disabled scripts too, and a disabled one never ran Start.
+        if (!audioSource || !IsGamePiece(other) || (_useRoller && Mathf.Abs(_roller.realRpm) < 0.1f)) return;
         audioSource.Play();
     }
     

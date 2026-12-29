@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using MoSimLib;
 using RobotFramework.Components;
@@ -11,29 +12,20 @@ namespace RobotFramework.Controllers.GamePieceSystem
         where TPiece : GamePiece<TData> where TData : IGamePieceData
     {
         private GamePieceGraph _graph;
+        private GamePieceState _initialDestination;
         private readonly RobotGamePieceController<TPiece, TData>.GamePieceControllerNode _inner;
-        private GamePieceState _currentNode;
-        private GamePieceState _destination;
-        private GamePieceState _pendingDestination;
+        private StateCommandRobotBase _animationPointOwner;
+        private string _animationPointPath;
 
-        private List<GamePieceState> _currentPath;
-        private int _pathIndex;
-
-        private enum TraversalState
-        {
-            Idle, 
-            Moving, 
-            Arrived,
-        }
-
-        private TraversalState _traversal = TraversalState.Idle;
+        /// <summary>The active graph, including Scene-authored points and connections, after SetGraph.</summary>
+        public GamePieceGraph Graph => _graph;
 
         public RobotPiecePathController(
             GamePieceGraph graph, RobotGamePieceController<TPiece, TData>.GamePieceControllerNode inner)
         {
-            _graph = graph;
-            _currentNode = graph.GetPreload();
             _inner = inner;
+            _graph = ApplyAuthoredPaths(graph);
+            ResetPath();
         }
         
         public RobotPiecePathController(
@@ -51,7 +43,8 @@ namespace RobotFramework.Controllers.GamePieceSystem
 
         private void SetGraphV1(GamePieceGraph graph)
         {
-            _graph = graph;
+            _graph = ApplyAuthoredPaths(graph);
+            ResetPath();
         }
         
         public MoSimResult<MoSimLib.Void> SetGraph(GamePieceGraph graph, GamePieceState node)
@@ -63,10 +56,76 @@ namespace RobotFramework.Controllers.GamePieceSystem
 
         private void SetGraphV1(GamePieceGraph graph, GamePieceState node)
         {
-            _graph = graph;
-            _currentNode = node;
-            _destination = node;
-            _traversal = TraversalState.Arrived;
+            SetGraphV1(graph);
+            _initialDestination = node;
+        }
+
+        private void ResetPath()
+        {
+            _initialDestination = null;
+            _inner.IntakeState = null;
+            _inner.ClearQueuedPaths();
+        }
+
+        private GamePieceGraph ApplyAuthoredPaths(GamePieceGraph graph)
+        {
+            if (_animationPointOwner) _animationPointOwner.SetAnimationPoints(_animationPointPath, null);
+            _animationPointOwner = null;
+            if (_inner == null) return graph;
+            var owner = _inner.PathOwner;
+            if (!owner && _inner.gamePieceController) owner = _inner.gamePieceController.gameObject;
+            var name = _inner.pieceName?.Trim();
+            Dictionary<string, GamePieceRegion> regions = null;
+            if (graph != null && owner && owner.TryGetComponent<GamePiecePathEdits>(out _))
+            {
+                var pathEdits = owner.GetComponents<GamePiecePathEdits>();
+                // Regions are read first: a path can carry region edits and no graph edits at all.
+                foreach (var edits in pathEdits)
+                {
+                    var found = edits.ReadRegions(graph, name);
+                    if (found == null) continue;
+                    regions ??= new Dictionary<string, GamePieceRegion>();
+                    foreach (var entry in found) regions[entry.Key] = entry.Value;
+                }
+                _inner.SetAuthoredRegions(regions);
+
+                var originalStates = _inner.GetOriginalPathStates();
+                foreach (var edits in pathEdits)
+                {
+                    var edited = edits.ApplyTo(graph, name, originalStates, out var states);
+                    if (ReferenceEquals(edited, graph)) continue;
+                    _inner.SetAuthoredPathStates(new List<GamePieceState>(states.Values));
+                    if (edits.source is StateCommandRobotBase robot && !string.IsNullOrEmpty(name))
+                    {
+                        robot.SetAnimationPoints(name, states);
+                        _animationPointOwner = robot;
+                        _animationPointPath = name;
+                    }
+                    return edited;
+                }
+            }
+            else _inner.SetAuthoredRegions(null);
+            _inner.SetAuthoredPathStates(null);
+            return graph;
+        }
+
+        /// <summary>Gets a point from the active BFS graph, including points added in Animation Edit Mode.</summary>
+        /// <returns>The controller's state object, or null if the graph or named point is unavailable.</returns>
+        public GamePieceState GetAnimationPoint(string name)
+        {
+            if (_graph == null || string.IsNullOrWhiteSpace(name)) return null;
+
+            string requestedName = name.Trim();
+            foreach (var (state, _) in _graph.EnumerateNodes())
+                if (string.Equals(state.name?.Trim(), requestedName, StringComparison.OrdinalIgnoreCase))
+                    return state;
+            return null;
+        }
+
+        public bool TryGetPathPoint(string name, out GamePieceState point)
+        {
+            point = GetAnimationPoint(name);
+            return point != null;
         }
 
         /// <summary>
@@ -84,15 +143,9 @@ namespace RobotFramework.Controllers.GamePieceSystem
 
         private void SendToV1(GamePieceState destination)
         {
-            if (!HasPiece()) return;
-            if (destination == _destination) return; // already headed there
-            if (_traversal == TraversalState.Moving)
-                _pendingDestination = destination;
-            else
-            {
-                if (destination == _currentNode) return;
-                SetDestination(destination);
-            }
+            if (!_inner.HasPiece() || destination == null || _graph == null) return;
+            _initialDestination = null;
+            _inner.PathDestination = destination;
         }
 
         /// <summary>
@@ -107,7 +160,9 @@ namespace RobotFramework.Controllers.GamePieceSystem
         }
 
         private bool IsAtV1(GamePieceState node) =>
-            _traversal != TraversalState.Moving && _currentNode == node;
+            node != null && _inner.HasPiece() && _inner.atTarget &&
+            string.Equals(_inner.wasMovingTo, node.name?.Trim(), StringComparison.OrdinalIgnoreCase) &&
+            (_inner.HeldPieces[0].TargetState == null || _inner.HeldPieces[0].TargetState == _inner.wasMovingTo);
 
         /// <summary>
         /// Returns true when the piece has arrived at the commanded destination.
@@ -119,7 +174,7 @@ namespace RobotFramework.Controllers.GamePieceSystem
         }
 
         private bool IsAtDestinationV1() =>
-            _destination != null && IsAtV1(_destination);
+            IsAtV1(_inner.PathDestination ?? _initialDestination);
 
         /// <summary>
         /// Passthrough — the underlying controller still owns intake logic.
@@ -136,19 +191,19 @@ namespace RobotFramework.Controllers.GamePieceSystem
         /// Release the piece with force in the holding target's local axes.
         /// Safe to call every frame — the underlying controller guards this.
         /// </summary>
-        public MoSimResult<MoSimLib.Void> Release(Vector3 force)
+        public MoSimResult<MoSimLib.Void> Release(Vector3 force) => Release(force, false);
+
+        /// <summary>Optionally adds the holding body's velocity at the piece's position.</summary>
+        public MoSimResult<MoSimLib.Void> Release(Vector3 force, bool inheritParentVelocity = false)
         {
             var version = MoSim.ActiveVersion;
-            ReleaseV1(force);
+            ReleaseV1(force, inheritParentVelocity);
             return MoSimResult<MoSimLib.Void>.Success(new MoSimLib.Void());
         }
 
-        private void ReleaseV1(Vector3 force)
+        private void ReleaseV1(Vector3 force, bool inheritParentVelocity)
         {
-            _inner.ReleaseGamePieceWithForce(force);
-            _traversal = TraversalState.Idle;
-            _currentPath = null;
-            _pendingDestination = null;
+            _inner.ReleaseGamePieceWithForce(force, inheritParentVelocity: inheritParentVelocity);
         }
 
         /// <summary>
@@ -166,12 +221,6 @@ namespace RobotFramework.Controllers.GamePieceSystem
         {
             _inner.RequestIntake(intake, request);
 
-            // When a piece is newly acquired, reset position tracking to intake node
-            if (_inner.HasPiece() && _inner.atTarget && _traversal == TraversalState.Idle)
-            {
-                _currentNode = _inner.GetCurrentState();
-                _traversal   = TraversalState.Arrived;
-            }
         }
 
         public MoSimResult<MoSimLib.Void> RequestIntakeFromSmoothHandoff(GamePieceIntake<TPiece, TData> intake, GamePieceState intakeTarget,
@@ -187,15 +236,8 @@ namespace RobotFramework.Controllers.GamePieceSystem
         {
             _inner.RequestIntake(intake, request);
 
-            if (_inner.HasPiece() && _inner.atTarget && _traversal == TraversalState.Idle)
-            {
-                _currentNode = _inner.GetCurrentState();
-                _traversal   = TraversalState.Arrived;
-            }
-            else if (!_inner.HasPiece() && request && _traversal == TraversalState.Idle)
-            {
-                _inner.SetTargetState(intakeTarget);
-            }
+            if (request)
+                _inner.IntakeState = intakeTarget?.name?.Trim().ToLower();
         }
 
         public MoSimResult<MoSimLib.Void> Tick()
@@ -207,80 +249,46 @@ namespace RobotFramework.Controllers.GamePieceSystem
 
         private void TickV1()
         {
-            if (!_inner.HasPiece())
+            var destination = _inner.PathDestination;
+            if (_graph == null || destination == null || !_inner.HasPiece()) return;
+
+            foreach (var held in _inner.HeldPieces)
             {
-                _traversal = TraversalState.Idle;
-                _pendingDestination = null;
-                return;
-            }
-            
-            switch (_traversal)
-            {
-                case TraversalState.Idle:
+                // Finish the current hop before rebuilding the route from its arrival state.
+                if (!held.AtTarget) continue;
 
-                    break;
-
-                case TraversalState.Arrived:
-                    if (_pendingDestination != null)
+                if (held.RequestedDestination != destination)
+                {
+                    GamePieceState current = null;
+                    foreach (var node in _graph.EnumerateNodes())
                     {
-                        SetDestination(_pendingDestination);
-                        _pendingDestination = null;
+                        if (!string.Equals(node.State.name?.Trim(), held.StateName, StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        current = node.State;
+                        break;
                     }
 
-                    if (_currentPath != null && _pathIndex < _currentPath.Count)
+                    held.RequestedDestination = destination;
+                    held.TargetState = held.StateName;
+                    held.Path = null;
+                    held.Curve = default;
+                    held.UseSpeedProfile = false;
+                    if (current == null || current == destination) continue;
+
+                    List<GamePieceState> path = _graph.FindPath(current, destination);
+                    if (path == null) continue;
+                    held.Path = new Queue<(GamePieceState, GamePieceCurve)>();
+                    for (int i = 1; i < path.Count; i++)
                     {
-                        GamePieceState nextNode = _currentPath[_pathIndex];
-                        _inner.SetTargetState(nextNode);
-                        _traversal = TraversalState.Moving;
-                    } else if (_destination != _currentNode && _currentPath == null)
-                    {
-                        SetDestination(_destination);
+                        var target = path[i];
+                        held.Path.Enqueue((target, _graph.GetCurve(path[i - 1], target)));
+                        held.UseSpeedProfile |= target.maxAcceleration > 0f ||
+                                                (i == path.Count - 1 && target.deceleration > 0f);
                     }
-                    break;
+                }
 
-                case TraversalState.Moving:
-                    // Check if the piece has reached the next node
-                    GamePieceState target = _currentPath?[_pathIndex];
-                    
-                    if (target != null && _inner.currentStateNum == target.stateNum && _inner.atTarget)
-                    {
-                        _currentNode = target;
-                        _pathIndex++;
-                        _traversal = TraversalState.Arrived;
-
-
-                        // Apply pending destination at this node boundary
-                        if (_pendingDestination != null)
-                        {
-                            SetDestination(_pendingDestination);
-                            _pendingDestination = null;
-                        }
-                    }
-
-                    break;
+                held.TryAdvancePath();
             }
         }
-
-        private void SetDestination(GamePieceState destination)
-        {
-            if (destination == _currentNode)
-            {
-                // Already here
-                _destination = destination;
-                _currentPath = null;
-                _pathIndex = 0;
-                _traversal = TraversalState.Arrived;
-                return;
-            }
-
-            List<GamePieceState> path = _graph.FindPath(_currentNode, destination);
-            if (path == null) return; // FindPath logs the error
-
-            _destination = destination;
-            _currentPath = path;
-            _pathIndex = 0; // index 0 is _currentNode starting at 0 makes sure it finishes animating to the entry point
-            _traversal = TraversalState.Moving; // trigger first hop next tick
-        }
-
     }
 }
