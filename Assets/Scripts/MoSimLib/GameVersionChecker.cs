@@ -39,18 +39,24 @@ namespace MoSimLib
             StartCoroutine(GetRequest());
         }
 
-        string RequiredVersion = "";
+        /// <summary>The latest release's version, or empty until (or if never) the check succeeds.</summary>
+        public string RequiredVersion { get; private set; } = "";
+
         /// <summary>
         /// Checks if the current game version matches the required version.
         /// </summary>
         /// <returns>True if the versions match, false otherwise.</returns>
         public bool IsGameVersionValid()
         {
-            // In a real implementation, you would retrieve the current game version
-            // from a reliable source, such as a server or a configuration file.
-            // For this example, we'll just use a hardcoded value.
-            string currentVersion = Application.version;
-            return currentVersion == RequiredVersion;
+            return Application.version == RequiredVersion;
+        }
+
+        /// <summary>Why <see cref="IsGameVersionValid"/> is false, for the log.</summary>
+        public string InvalidReason()
+        {
+            return string.IsNullOrEmpty(RequiredVersion)
+                ? $"the latest release's version could not be fetched (this is {Application.version})"
+                : $"this is {Application.version} but the latest release is {RequiredVersion}";
         }
 
         /// <summary>
@@ -73,22 +79,22 @@ namespace MoSimLib
                         if (!string.IsNullOrEmpty(tag))
                         {
                             RequiredVersion = tag.Trim('v');
-                            Debug.Log("Required game version: " + RequiredVersion);
+                            Debug.Log($"[Version] Latest release is {RequiredVersion}; this is {Application.version}.");
                             yield break;
                         }
 
-                        Debug.Log("Version check response had no tag_name: " + www.downloadHandler.text);
+                        Debug.Log($"[Version] Check attempt {attempt + 1} got no tag_name: {www.downloadHandler.text}");
                     }
                     else
                     {
-                        Debug.Log(www.error);
+                        Debug.Log($"[Version] Check attempt {attempt + 1} failed: {www.error}");
                     }
                 }
 
                 yield return new WaitForSeconds(5f);
             }
 
-            Debug.LogWarning("Version check failed, leaderboard submissions will be skipped this session");
+            Debug.LogWarning("[Version] Could not fetch the latest release; leaderboard submissions will be skipped this session.");
         }
 
 

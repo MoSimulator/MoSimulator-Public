@@ -254,7 +254,8 @@ namespace GameSystems.Modding.Authoring.GameSystems.Modding.Editor
                 gameName = modpack.GameOption != null ? modpack.GameOption.name : null,
                 gameType = modpack.GameOption != null ? modpack.GameOption.GameType.ToString() : null,
                 modDll = modDllName,
-                buildHost = Application.platform.ToString()
+                buildHost = Application.platform.ToString(),
+                robots = ListRobots(modpack)
             };
 
             if (modpack != null)
@@ -275,6 +276,20 @@ namespace GameSystems.Modding.Authoring.GameSystems.Modding.Editor
             var manifestJson = JsonUtility.ToJson(manifest, true);
             var manifestPath = Path.Combine(buildPath, "modpack.json");
             File.WriteAllText(manifestPath, manifestJson);
+        }
+
+        /// <summary>
+        /// Each robot and the path it has in the bundle, which is its project path in lower case, so the game can
+        /// load it without the rest of the mod.
+        /// </summary>
+        private static ModBundles.RobotSummary[] ListRobots(BaseModpackSO modpack)
+        {
+            return modpack?.Robots?.Where(robot => robot != null).Select(robot =>
+            {
+                var summary = ModBundles.RobotSummary.Of(robot);
+                summary.assetPath = AssetDatabase.GetAssetPath(robot).ToLowerInvariant();
+                return summary;
+            }).ToArray() ?? Array.Empty<ModBundles.RobotSummary>();
         }
 
         private static string Sanitize(string modpackName)

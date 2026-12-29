@@ -172,7 +172,7 @@ namespace Prefabs.Games.Rebuilt.Robots.ReBlitz
             Vector3 halfExtents = Vector3.Scale(canRange.size, canRange.transform.lossyScale) * 0.5f;
             Vector3 center = canRange.transform.TransformPoint(canRange.center);
             
-            return Physics.CheckBox(center, halfExtents, canRange.transform.rotation, fuelLayerMask); // returns true if a fuel (gamepiece1 aka fuellayermask) is within the bounds of an isTrigger collider (canrange)
+            return PhysicsOverlap.AnyBox(center, halfExtents, canRange.transform.rotation, fuelLayerMask);
         }
 
         private void HopperCanRangeDebouncer()

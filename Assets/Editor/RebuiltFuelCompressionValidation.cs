@@ -11,6 +11,182 @@ public static class RebuiltFuelCompressionValidation
     private const float CompressionDepth = 0.05f;
     private const float FrictionMultiplier = 6f;
 
+    public static string RunSingleFuelSphere()
+    {
+        if (EditorApplication.isPlaying) throw new InvalidOperationException("Run outside play mode.");
+        var scene = UnityEditor.SceneManagement.EditorSceneManager.NewPreviewScene();
+        var modifier = new RebuiltFuelContactModifier();
+        try
+        {
+            var prefab = AssetDatabase.LoadAssetAtPath<GameObject>("Assets/Prefabs/Games/Rebuilt/Fuel.prefab");
+            var physics = scene.GetPhysicsScene();
+            var fuel = new Rigidbody[2];
+            var primary = new SphereCollider[2];
+            var alternate = new SphereCollider[2];
+            for (int i = 0; i < fuel.Length; i++)
+            {
+                var instance = (GameObject)PrefabUtility.InstantiatePrefab(prefab, scene);
+                fuel[i] = instance.GetComponent<Rigidbody>();
+                fuel[i].useGravity = false;
+                primary[i] = instance.transform.Find("Colliders/Sphere").GetComponent<SphereCollider>();
+                alternate[i] = instance.transform.Find("Colliders/Fuel Sphere").GetComponent<SphereCollider>();
+                modifier.RegisterFuel(i, fuel[i]);
+            }
+
+            (float closest, float exitSpeed) Impact(float speed)
+            {
+                foreach (var body in fuel) body.gameObject.SetActive(false);
+                for (int i = 0; i < fuel.Length; i++)
+                {
+                    fuel[i].transform.position = new Vector3(i == 0 ? -0.225f : 0.225f, 1f, 0f);
+                    fuel[i].gameObject.SetActive(true);
+                    fuel[i].velocity = Vector3.right * (i == 0 ? speed : -speed);
+                    fuel[i].angularVelocity = Vector3.zero;
+                }
+                Physics.SyncTransforms();
+                float closest = float.PositiveInfinity;
+                for (int step = 0; step < 80; step++)
+                {
+                    modifier.PrepareStep(Vector3.zero, 0f, 0.25f);
+                    physics.Simulate(Time.fixedDeltaTime);
+                    closest = Mathf.Min(closest, Vector3.Distance(fuel[0].position, fuel[1].position));
+                }
+                return (closest, fuel[1].velocity.x);
+            }
+
+            int fuelLayer = 1 << primary[0].gameObject.layer;
+            void CheckLayout(bool compact)
+            {
+                for (int i = 0; i < fuel.Length; i++)
+                    if (!primary[i].enabled || primary[i].hasModifiableContacts != compact ||
+                        alternate[i].enabled == compact || ((primary[i].excludeLayers.value & fuelLayer) == 0) != compact)
+                        throw new InvalidOperationException("Fuel collider layout does not match the expected lifecycle state.");
+            }
+
+            var slowLegacy = Impact(1f);
+            var fastLegacy = Impact(4f);
+            modifier.Enable();
+            var slowCompact = Impact(1f);
+            var fastCompact = Impact(4f);
+            CheckLayout(true);
+            var results = new List<string>();
+            Check("slow fuel impact separation", slowCompact.closest, slowLegacy.closest, results);
+            Check("fast fuel impact separation", fastCompact.closest, fastLegacy.closest, results);
+            Check("fast fuel exit speed", fastCompact.exitSpeed, fastLegacy.exitSpeed, results);
+
+            modifier.Disable();
+            CheckLayout(false);
+            modifier.Enable();
+            modifier.PrepareStep(Vector3.zero, 0f, 0.25f);
+            CheckLayout(true);
+            modifier.UnregisterFuel(0);
+            if (!alternate[0].enabled || primary[0].hasModifiableContacts)
+                throw new InvalidOperationException("Unregister did not restore the fuel colliders.");
+            // A custom exclusion using an unused layer keeps the same pair geometry in this trial.
+            alternate[0].excludeLayers = alternate[0].excludeLayers.value | (1 << 31);
+            modifier.RegisterFuel(0, fuel[0]);
+            modifier.PrepareStep(Vector3.zero, 0f, 0.25f);
+            CheckLayout(false);
+            results.Add("PASS single fuel sphere lifecycle, zero compression, and mixed-layout fallback.");
+            return string.Join("\n", results);
+        }
+        finally
+        {
+            modifier.Dispose();
+            UnityEditor.SceneManagement.EditorSceneManager.ClosePreviewScene(scene);
+        }
+    }
+
+    public static string RunCrowdedCompression()
+    {
+        if (EditorApplication.isPlaying) throw new InvalidOperationException("Run outside play mode.");
+        var scene = UnityEditor.SceneManagement.EditorSceneManager.NewPreviewScene();
+        using var modifier = new RebuiltFuelContactModifier();
+        Action<PhysicsScene, Unity.Collections.NativeArray<ModifiableContactPair>> observe = null;
+        try
+        {
+            int CreateChassis(float x)
+            {
+                var robot = new GameObject("Compression chassis");
+                SceneManager.MoveGameObjectToScene(robot, scene);
+                robot.transform.position = new Vector3(x, 0.165f, 0f);
+                var box = robot.AddComponent<BoxCollider>();
+                box.size = new Vector3(0.4f, 0.2f, 2f);
+                var body = robot.AddComponent<Rigidbody>();
+                body.useGravity = false;
+                body.constraints = RigidbodyConstraints.FreezeAll;
+                modifier.RegisterRobotBody(body, box);
+                return box.GetInstanceID();
+            }
+
+            SphereCollider CreateFuel(int slot, Vector3 position)
+            {
+                var obj = new GameObject("Compression fuel");
+                SceneManager.MoveGameObjectToScene(obj, scene);
+                obj.transform.position = position;
+                var sphere = obj.AddComponent<SphereCollider>();
+                sphere.radius = 0.075f;
+                var body = obj.AddComponent<Rigidbody>();
+                body.isKinematic = true;
+                modifier.RegisterFuel(slot, body);
+                return sphere;
+            }
+
+            int crowdedBox = CreateChassis(0f);
+            int loneBox = CreateChassis(3f);
+            int crowdedProbe = CreateFuel(0, Vector3.zero).GetInstanceID();
+            int loneProbe = CreateFuel(1, Vector3.right * 3f).GetInstanceID();
+            var extras = new SphereCollider[8];
+            for (int i = 0; i < extras.Length; i++)
+            {
+                float z = (i / 2 + 1) * 0.2f * (i % 2 == 0 ? 1f : -1f);
+                extras[i] = CreateFuel(i + 2, Vector3.forward * z);
+            }
+            CreateFuel(10, new Vector3(3f, 0.2f, 0.5f)); // Above the lower-chassis footprint.
+
+            float crowded = float.NaN;
+            float lone = float.NaN;
+            var gate = new object();
+            modifier.Enable();
+            observe = (_, pairs) =>
+            {
+                foreach (var pair in pairs)
+                {
+                    if (pair.contactCount == 0) continue;
+                    int first = pair.colliderInstanceID;
+                    int second = pair.otherColliderInstanceID;
+                    lock (gate)
+                    {
+                        if ((first == crowdedBox && second == crowdedProbe) || (second == crowdedBox && first == crowdedProbe))
+                            crowded = pair.GetSeparation(0);
+                        if ((first == loneBox && second == loneProbe) || (second == loneBox && first == loneProbe))
+                            lone = pair.GetSeparation(0);
+                    }
+                }
+            };
+            Physics.ContactModifyEvent += observe;
+
+            foreach (int extraCount in new[] { 0, 1, 6, 7, 8, 0 })
+            {
+                for (int i = 0; i < extras.Length; i++) extras[i].enabled = i < extraCount;
+                crowded = lone = float.NaN;
+                Physics.SyncTransforms();
+                modifier.PrepareStep(Physics.gravity, 0.1f, 0.25f, compressedEdgeGlide: false);
+                scene.GetPhysicsScene().Simulate(0.01f);
+                float expected = Mathf.Max(0.05f, 0.1f - extraCount * (0.05f / 7f)) - 0.01f;
+                if (!(Mathf.Abs(crowded - expected) < 0.001f && Mathf.Abs(lone - 0.09f) < 0.001f))
+                    throw new InvalidOperationException($"With {extraCount + 1} fuel: crowded separation {crowded:F3}, expected {expected:F3}, other robot separation {lone:F3}, expected 0.090.");
+            }
+            return "PASS crowded compression: one-piece maximum, per-robot reduction, floor, and recovery.";
+        }
+        finally
+        {
+            if (observe != null) Physics.ContactModifyEvent -= observe;
+            modifier.Disable();
+            UnityEditor.SceneManagement.EditorSceneManager.ClosePreviewScene(scene);
+        }
+    }
+
     public static string RunPerformance()
     {
         if (EditorApplication.isPlaying) throw new InvalidOperationException("Run outside play mode.");
@@ -263,6 +439,7 @@ public static class RebuiltFuelCompressionValidation
         results.Add(RunTiltedSupport());
         results.Add(RunCompressedEdges());
         results.Add(RunLifecycle());
+        results.Add(RunSingleFuelSphere());
         return string.Join("\n", results);
     }
 

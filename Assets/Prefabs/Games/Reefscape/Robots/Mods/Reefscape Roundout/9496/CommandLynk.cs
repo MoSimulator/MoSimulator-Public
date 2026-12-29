@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using Games.Reefscape.Enums;
 using Games.Reefscape.GamePieceSystem;
 using Games.Reefscape.Robots;
@@ -13,7 +14,7 @@ using UnityEngine;
 
 namespace Prefabs.Reefscape.Robots.Mods.TestingMod._9496
 {
-    public class CommandLynk : ReefscapeCommandRobotBase
+    public class CommandLynk : ReefscapeCommandRobotBase, IGamePieceGraphSource
     {
         [Header("Components")] [SerializeField]
         private GenericElevator elevator;
@@ -101,13 +102,28 @@ namespace Prefabs.Reefscape.Robots.Mods.TestingMod._9496
             Scheduler.AddLateRecursive(UpdatePids);
         }
 
+        private (GamePieceGraph Coral, GamePieceGraph Algae) BuildGamePieceGraphs()
+        {
+            var coralGraph = new GamePieceGraph();
+            if (coralStowState != null) coralGraph.AddNode(coralStowState, isPreload: true);
+
+            var algaeGraph = new GamePieceGraph();
+            if (algaeStowState != null) algaeGraph.AddNode(algaeStowState);
+
+            return (coralGraph, algaeGraph);
+        }
+
+        IEnumerable<(string Name, GamePieceGraph Graph)> IGamePieceGraphSource.GetGamePieceGraphs()
+        {
+            var (coralGraph, algaeGraph) = BuildGamePieceGraphs();
+            yield return (nameof(ReefscapeGamePieceType.Coral), coralGraph);
+            yield return (nameof(ReefscapeGamePieceType.Algae), algaeGraph);
+        }
+
         private void SetupGamePieceController()
         {
-            var coralGraph = new GamePieceGraph()
-                .AddNode(coralStowState, isPreload: true);
-            var algaeGraph = new GamePieceGraph()
-                .AddNode(algaeStowState);
-            
+            var (coralGraph, algaeGraph) = BuildGamePieceGraphs();
+
             _coralController = RobotGamePieceController.GetPieceByName(ReefscapeGamePieceType.Coral.ToString());
             _coralController.gamePieceStates = coralGraph.GetStates();
             _coralController.intakes.Add(coralIntake);

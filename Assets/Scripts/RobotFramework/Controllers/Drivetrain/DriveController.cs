@@ -44,6 +44,9 @@ namespace RobotFramework.Controllers.Drivetrain
         [Tooltip("The maximum rotational velocity of the robot, in degrees/second. Values of 0 or lower default to using the maximum kinematically feasible rotational velocity.")]
         [SerializeField] protected float maxOmega = 0f;
 
+        [Tooltip("Offset in degrees added to the target heading in stick-heading mode only. Use 180 to point the robot's rear toward the stick direction. Positive values turn clockwise when viewed from above.")]
+        [SerializeField] protected float headingOffsetDegrees = 0f;
+
         [Header("Hardware Configuration")]
         [Tooltip("Configuration for the drive motor used by the drivetrain")]
         [SerializeField] protected Motor motor;
@@ -111,6 +114,10 @@ namespace RobotFramework.Controllers.Drivetrain
         private WheelSetpoint[] _wheelSetpoints;
         private WheelContactPatch[] _contactPatches;
         private readonly RaycastHit[] _contactQuery = new RaycastHit[16];
+#if UNITY_EDITOR
+        private static bool UseOptimizedWheelQueries = true;
+        private static bool ReuseTreadForBenchmark;
+#endif
         private readonly Collider[] _obstacleQuery = new Collider[64];
         private MeshCollider _wheelContactShape;
         private Mesh _wheelContactMesh;
@@ -131,6 +138,8 @@ namespace RobotFramework.Controllers.Drivetrain
 
         // Inputs
         protected ChassisVelocity? _override = null;
+        private float? _stickTargetHeading;
+        private Object _headingCamera;
         protected float _turnAssist = 0f;
         protected bool _turnOverride = false;
         protected float _driveMp;
@@ -209,6 +218,7 @@ namespace RobotFramework.Controllers.Drivetrain
 
         private void ClearDriveTargets()
         {
+            _stickTargetHeading = null;
             _override = null;
             _brakeOverrideOnce = null;
             _turnAssist = 0f;
@@ -440,7 +450,8 @@ namespace RobotFramework.Controllers.Drivetrain
             var key3 = _robotBase.DriveSpeed3Action;
             if (key1 == null && key2 == null && key3 == null) return;
 
-            var mode = (ActionKeyMode)SettingsAccess.ReadActionKeyMode();
+            var tuning = _robotBase.Tuning;
+            var mode = (ActionKeyMode)tuning.ActionKeyMode;
 
             if (mode == ActionKeyMode.Toggle)
             {
@@ -448,13 +459,13 @@ namespace RobotFramework.Controllers.Drivetrain
                 else if (key2 != null && key2.WasPressedThisFrame()) ToggleLatch(1);
                 else if (key3 != null && key3.WasPressedThisFrame()) ToggleLatch(2);
 
-                _actionKeyMp = _latchedActionKey < 0 ? 1f : SettingsAccess.ReadDriveActionKeyPercent(_latchedActionKey);
+                _actionKeyMp = _latchedActionKey < 0 ? 1f : tuning.SlowMode(_latchedActionKey);
             }
             else
             {
-                if (key1 != null && key1.IsPressed()) _actionKeyMp = SettingsAccess.ReadDriveActionKeyPercent(0);
-                else if (key2 != null && key2.IsPressed()) _actionKeyMp = SettingsAccess.ReadDriveActionKeyPercent(1);
-                else if (key3 != null && key3.IsPressed()) _actionKeyMp = SettingsAccess.ReadDriveActionKeyPercent(2);
+                if (key1 != null && key1.IsPressed()) _actionKeyMp = tuning.SlowMode(0);
+                else if (key2 != null && key2.IsPressed()) _actionKeyMp = tuning.SlowMode(1);
+                else if (key3 != null && key3.IsPressed()) _actionKeyMp = tuning.SlowMode(2);
                 else _actionKeyMp = 1f;
 
                 _latchedActionKey = -1;
@@ -565,8 +576,20 @@ namespace RobotFramework.Controllers.Drivetrain
                     v.vx *= effectiveMp * GetMaxVelocity();
                     v.vy *= effectiveMp * GetMaxVelocity();
 
-                    // Get rotation speed
-                    v.omega = -_robotBase.RotateAction.ReadValue<float>() * (_robotBase?.RotationSpeedMultiplier ?? 1f) * _turnMp * GetMaxOmega();
+                    // Heading mode feeds the same wheel/traction controller as rate steering. Rate steering
+                    // puts the turn input on its own curve: input times |input|^(exponent - 1) keeps its sign.
+                    float turnLimit = _robotBase.RotationSpeedMultiplier * _turnMp * GetMaxOmega();
+                    if (_stickTargetHeading.HasValue)
+                    {
+                        v.omega = CalculateHeadingOmega(_rb.rotation.eulerAngles.y, _stickTargetHeading.Value,
+                            _rb.angularVelocity.y * Mathf.Rad2Deg, turnLimit);
+                    }
+                    else
+                    {
+                        float turn = -_robotBase.RotateAction.ReadValue<float>();
+                        turn *= Mathf.Pow(Mathf.Abs(turn), _robotBase.Tuning.TurnExponent - 1f);
+                        v.omega = turn * turnLimit;
+                    }
                 }
             }
 
@@ -616,6 +639,38 @@ namespace RobotFramework.Controllers.Drivetrain
             return v;
         }
 
+        private void UpdateStickHeadingTarget()
+        {
+            var camera = _robotBase.ThirdPersonCam?.CameraObject ?? _robotBase.DriverStationCam?.CameraObject;
+            if (camera != _headingCamera)
+            {
+                _stickTargetHeading = null;
+                _headingCamera = camera;
+            }
+            if (!_robotBase.TurnToHeading || _robotBase.FirstPersonCam != null || camera == null ||
+                BaseGameManager.Instance.RobotState != RobotState.Enabled || _override != null || _turnOverride ||
+                !_robotBase.TryReadHeadingStick(out var stick))
+            {
+                _stickTargetHeading = null;
+                return;
+            }
+
+            _stickTargetHeading ??= _rb.rotation.eulerAngles.y;
+            if (stick.sqrMagnitude <= 0.04f) return; // Retain the last heading when released.
+            float referenceYaw = _robotBase.ThirdPersonCam != null
+                ? camera.transform.eulerAngles.y
+                : (_robotBase.Alliance == Alliance.Blue ? -90f : 90f);
+            _stickTargetHeading = referenceYaw + Mathf.Atan2(stick.x, stick.y) * Mathf.Rad2Deg + headingOffsetDegrees;
+        }
+
+        private static float CalculateHeadingOmega(float currentYaw, float targetYaw, float yawRate, float limit)
+        {
+            float error = Mathf.DeltaAngle(currentYaw, targetYaw);
+            // Slow near the target and damp angular momentum to avoid hunting around the heading.
+            if (Mathf.Abs(error) < 0.5f && Mathf.Abs(yawRate) < 1f) return 0f;
+            return Mathf.Clamp(error * 6f - yawRate * 0.35f, -limit, limit);
+        }
+
         /// <summary>
         /// Updates the drivetrain based on inputs.
         /// </summary>
@@ -626,6 +681,7 @@ namespace RobotFramework.Controllers.Drivetrain
             _debugGroundForceSum = 0f;
             _debugGroundedWheels = 0;
             #endif
+            UpdateStickHeadingTarget();
             _rb.maxLinearVelocity = GetMaxVelocity();
             ChassisVelocity v = CalculateTargetVelocity(out float norm);
 
@@ -636,7 +692,8 @@ namespace RobotFramework.Controllers.Drivetrain
                     DriveSwerve(v.vx, v.vy, v.omega);
                     break;
                 case DriveType.Differential:
-                    float omega = Mathf.Clamp(v.vy / GetMaxVelocity() + v.omega / GetMaxOmega(), -1f, 1f) * GetMaxOmega();
+                    float omega = _stickTargetHeading.HasValue ? v.omega
+                        : Mathf.Clamp(v.vy / GetMaxVelocity() + v.omega / GetMaxOmega(), -1f, 1f) * GetMaxOmega();
                     DriveDifferential(v.vx, omega);
                     break;
                 case DriveType.Mecanum:
@@ -1081,6 +1138,9 @@ namespace RobotFramework.Controllers.Drivetrain
 
         private struct WheelContact
         {
+#if UNITY_EDITOR
+            public int sampleSlot;
+#endif
             public Collider collider;
             public Vector3 point;
             public Vector3 normal;
@@ -1088,6 +1148,29 @@ namespace RobotFramework.Controllers.Drivetrain
             public float normalLoad;
             public bool physicalSupport;
             public Rigidbody rigidbody;
+        }
+
+        private readonly struct TreadHitFilter : PhysicsCast.IHitFilter<WheelContact>
+        {
+            private readonly Rigidbody _chassis;
+            private readonly Vector3 _up;
+
+            public TreadHitFilter(Rigidbody chassis, Vector3 up)
+            {
+                _chassis = chassis;
+                _up = up;
+            }
+
+            public bool TryAccept(RaycastHit hit, out WheelContact contact)
+            {
+                contact = default;
+                if (Vector3.Dot(hit.normal, _up) <= 0.1f) return false;
+                Collider collider = hit.collider;
+                Rigidbody body = collider ? collider.attachedRigidbody : null;
+                if (ReferenceEquals(body, _chassis)) return false;
+                contact = new WheelContact { collider = collider, rigidbody = body, point = hit.point, normal = hit.normal };
+                return true;
+            }
         }
 
         private Vector3 GetContactVelocity(WheelContact hit)
@@ -1175,10 +1258,15 @@ namespace RobotFramework.Controllers.Drivetrain
             _groundedWheelCount = 0;
             int floorWheelCount = 0;
             PhysicsScene physics = gameObject.scene.GetPhysicsScene();
+            float halfWidth = Mathf.Max(0.01f, contactPatchWidthInches) * 0.0254f * 0.5f;
+            float tolerance = Mathf.Max(0f, contactTolerance);
             for (int i = 0; i < _wheels.Length; i++)
             {
                 DriveWheel wheel = _wheels[i];
                 WheelContactPatch patch = _contactPatches[i];
+#if UNITY_EDITOR
+                int previousFloorCount = patch.FloorCount;
+#endif
                 patch.Count = 0;
                 patch.FloorCount = 0;
                 patch.NormalLoad = 0f;
@@ -1192,47 +1280,61 @@ namespace RobotFramework.Controllers.Drivetrain
                     continue;
                 }
                 collider.GetWorldPose(out Vector3 center, out _);
-                float radius = collider.radius * Mathf.Abs(wheel.transform.lossyScale.y);
-                float halfWidth = Mathf.Max(0.01f, contactPatchWidthInches) * 0.0254f * 0.5f;
-                Vector3 up = wheel.transform.up;
-                float tolerance = Mathf.Max(0f, contactTolerance);
+                var wheelTransform = wheel.transform;
+                float radius = collider.radius * Mathf.Abs(wheelTransform.lossyScale.y);
+                Quaternion rotation = wheelTransform.rotation;
+                Vector3 up = rotation * Vector3.up;
+                Vector3 forward = rotation * Vector3.forward;
+                Vector3 axle = rotation * Vector3.right;
                 bool nativeContact = collider.GetGroundHit(out WheelHit groundHit);
                 bool nativeSupport = nativeContact && groundHit.force > 0f;
                 // Physical wheel/chassis colliders can carry the robot instead of the
                 // WheelCollider suspension. Carpet sampling must work in either case.
                 {
+                    var filter = new TreadHitFilter(_rb, up);
+#if UNITY_EDITOR
+                    if (ReuseTreadForBenchmark) patch.Count = previousFloorCount;
+                    else
+#endif
                     for (int row = -1; row <= 1; row++)
                     {
                         float along = row * radius * 0.5f;
                         float treadDepth = Mathf.Sqrt(Mathf.Max(0f, radius * radius - along * along));
                         for (int column = -1; column <= 1; column++)
                         {
-                            Vector3 origin = center + wheel.transform.forward * along
-                                + wheel.transform.right * (column * halfWidth) + up * tolerance;
-                            int count = physics.Raycast(origin, -up, _contactQuery,
-                                treadDepth + 2f * tolerance, ~_fieldLayerMask, QueryTriggerInteraction.Ignore);
-                            float nearest = float.PositiveInfinity;
-                            int best = -1;
-                            for (int j = 0; j < count; j++)
+                            Vector3 origin = center + forward * along
+                                + axle * (column * halfWidth) + up * tolerance;
+                            float length = treadDepth + 2f * tolerance;
+#if UNITY_EDITOR
+                            if (!UseOptimizedWheelQueries)
                             {
-                                RaycastHit hit = _contactQuery[j];
-                                if (hit.rigidbody == _rb || Vector3.Dot(hit.normal, up) <= 0.1f) continue;
-                                if (hit.distance < nearest) { nearest = hit.distance; best = j; }
+                                if (TryGetOriginalTreadContact(physics, origin, up, length, filter, out WheelContact original))
+                                    patch.Hits[patch.Count++] = original;
+                                continue;
                             }
-                            if (best >= 0)
+#endif
+                            if (PhysicsCast.Ray(physics, origin, -up, length, ~_fieldLayerMask, QueryTriggerInteraction.Ignore,
+                                _contactQuery, filter, out WheelContact contact))
                             {
-                                RaycastHit hit = _contactQuery[best];
-                                patch.Hits[patch.Count++] = new WheelContact { collider = hit.collider, rigidbody = hit.rigidbody, point = hit.point, normal = hit.normal };
+#if UNITY_EDITOR
+                                contact.sampleSlot = (row + 1) * 3 + column + 1;
+#endif
+                                patch.Hits[patch.Count++] = contact;
                             }
                         }
                     }
                     if (patch.Count == 0 && nativeSupport)
+                    {
                         patch.Hits[patch.Count++] = new WheelContact { collider = groundHit.collider, rigidbody = groundHit.collider.attachedRigidbody, point = groundHit.point, normal = groundHit.normal };
+#if UNITY_EDITOR
+                        patch.Hits[0].sampleSlot = 9;
+#endif
+                    }
                     patch.FloorCount = patch.Count;
                     patch.NormalLoad = nativeSupport ? groundHit.force : 0f;
                     if (patch.FloorCount > 0) floorWheelCount++;
                 }
-                AddObstacleContacts(physics, wheel, center, radius, halfWidth, patch, nativeContact, groundHit);
+                AddObstacleContacts(physics, wheel, center, rotation, axle, radius, halfWidth, patch, nativeContact, groundHit);
                 if (patch.Count > 0) _groundedWheelCount++;
             }
             IsTouchingGround = false;
@@ -1288,13 +1390,31 @@ namespace RobotFramework.Controllers.Drivetrain
             }
         }
 
-        private void AddObstacleContacts(PhysicsScene physics, DriveWheel wheel, Vector3 center,
+#if UNITY_EDITOR
+        private bool TryGetOriginalTreadContact(PhysicsScene physics, Vector3 origin, Vector3 up, float length,
+            TreadHitFilter filter, out WheelContact contact)
+        {
+            int count = PhysicsCast.RayHits(physics, origin, -up, length, ~_fieldLayerMask,
+                QueryTriggerInteraction.Ignore, _contactQuery);
+            float nearest = float.PositiveInfinity;
+            contact = default;
+            for (int i = 0; i < count; i++)
+            {
+                RaycastHit hit = _contactQuery[i];
+                if (!(hit.distance < nearest) || !filter.TryAccept(hit, out WheelContact candidate)) continue;
+                nearest = hit.distance;
+                contact = candidate;
+            }
+            return nearest < float.PositiveInfinity;
+        }
+#endif
+
+        private void AddObstacleContacts(PhysicsScene physics, DriveWheel wheel, Vector3 center, Quaternion rotation, Vector3 axle,
             float radius, float halfWidth, WheelContactPatch patch, bool nativeContact, WheelHit groundHit)
         {
             const float skin = 0.0005f;
             EnsureWheelContactShape(radius + skin, halfWidth + skin);
-            Quaternion rotation = wheel.transform.rotation;
-            int count = physics.OverlapBox(center, new Vector3(halfWidth + skin, radius + skin, radius + skin),
+            int count = PhysicsOverlap.Box(physics, center, new Vector3(halfWidth + skin, radius + skin, radius + skin),
                 _obstacleQuery, rotation, ~_fieldLayerMask, QueryTriggerInteraction.Ignore);
             for (int j = 0; j < count && patch.Count < patch.Hits.Length; j++)
             {
@@ -1311,7 +1431,7 @@ namespace RobotFramework.Controllers.Drivetrain
                     for (int floor = 0; floor < patch.FloorCount; floor++)
                     {
                         if (patch.Hits[floor].collider != other) continue;
-                        interiorFloor = IsInteriorFloorBox(floorBox, center, wheel.transform.right,
+                        interiorFloor = IsInteriorFloorBox(floorBox, center, axle,
                             radius + skin, halfWidth + skin, patch.Hits[floor].normal);
                         break;
                     }
@@ -1330,7 +1450,6 @@ namespace RobotFramework.Controllers.Drivetrain
                     if (patch.Hits[floor].collider == other && Vector3.Dot(normal, patch.Hits[floor].normal) > 0.98f)
                     { sampledFloor = true; break; }
                 if (sampledFloor) continue;
-                Vector3 axle = wheel.transform.right;
                 Vector3 radial = Vector3.ProjectOnPlane(normal, axle).normalized;
                 float axial = Vector3.Dot(normal, axle);
                 Vector3 point = center - radial * radius;

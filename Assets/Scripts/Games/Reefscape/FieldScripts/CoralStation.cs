@@ -200,7 +200,7 @@ namespace Games.Reefscape.FieldScripts
             }
 
             var trigger = _stationTrigger.transform;
-            var results = Physics.OverlapBox(
+            var results = PhysicsOverlap.Box(
                 _stationTrigger.bounds.center,
                 Vector3.Scale(_stationTrigger.size * 0.5f, trigger.lossyScale),
                 trigger.rotation,

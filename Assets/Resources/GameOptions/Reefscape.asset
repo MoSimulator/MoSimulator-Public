@@ -13,11 +13,6 @@ MonoBehaviour:
   m_Name: Reefscape
   m_EditorClassIdentifier: 
   <GameYear>k__BackingField: 2025
-  <MainMenuScene>k__BackingField:
-    asset: {fileID: 102900000, guid: 6536108c2b57c494bbb276e8586432eb, type: 3}
-    guid: 6536108c2b57c494bbb276e8586432eb
   <GameScene>k__BackingField:
     asset: {fileID: 102900000, guid: 39adf27395e541e49af44545c6105755, type: 3}
     guid: 39adf27395e541e49af44545c6105755
-  <GameBackground>k__BackingField: {fileID: 21300000, guid: 9523f7854c164c540a57b55055436625,
-    type: 3}

@@ -70,7 +70,7 @@ namespace RobotFramework.Controllers.GamePieceSystem
                 lockYAxis, lockZAxis, out distance, out distanceMagnitude));
         }
 
-        private static int MoveToBreakableV1<TData>(
+        internal static int MoveToBreakableV1<TData>(
             GamePiece<TData> gamePiece,
             Transform target,
             float intakeSpeed,
@@ -86,40 +86,36 @@ namespace RobotFramework.Controllers.GamePieceSystem
             bool lockYAxis,
             bool lockZAxis,
             out Vector3 distance,
-            out float distanceMagnitude) where TData : IGamePieceData
+            out float distanceMagnitude, Vector3? position = null) where TData : IGamePieceData
         {
-            intakeSpeed *= 0.0254f;
-            intakeForce *= 0.0254f;
+            var goal = position ?? target.position;
+            intakeSpeed *= GamePieceRegion.InchesToMeters;
+            intakeForce *= GamePieceRegion.InchesToMeters;
             if (!planarTolerance)
             {
-                maxDistance *= 0.0254f;
+                maxDistance *= GamePieceRegion.InchesToMeters;
             }
-            accuracy *= 0.0254f;
-            boxExtents *= 0.0254f;
+            accuracy *= GamePieceRegion.InchesToMeters;
+            boxExtents *= GamePieceRegion.InchesToMeters;
 
-            if (BaseGameManager.Instance.RobotState == RobotState.Disabled)
-            {
-                distance = Difference(target.position, gamePiece.transform.position);
-                distanceMagnitude = distance.magnitude;
+            distance = goal - gamePiece.transform.position;
+            distanceMagnitude = distance.magnitude;
+            bool disabled = BaseGameManager.Instance.RobotState == RobotState.Disabled;
+            // Disabled robots have always used the radial accuracy check for handoff.
+            int result = planarTolerance && !disabled
+                ? CheckPlanarRange(Quaternion.Inverse(target.rotation) * distance, boxExtents, maxDistance)
+                : distanceMagnitude <= accuracy ? 1 : distanceMagnitude < maxDistance ? 0 : -1;
+            if (disabled) return result;
 
-                if (distance.magnitude <= accuracy)
-                    return 1;
-                if (distance.magnitude < maxDistance)
-                    return 0;
-                return -1;
-            }
-
-            var currentPose = gamePiece.transform.position;
-            distance = Difference(target.position, currentPose);
             var rotation = gamePiece.transform.rotation;
             var targetRotation = ResolveTargetRotation(rotation, target.rotation, gamePiece.GamePieceData);
             var rotationError = Quaternion.Angle(rotation, targetRotation);
             var rotationVelocity = Quaternion.Euler(gamePiece.rigidbody.angularVelocity);
             var currentVelocity = gamePiece.rigidbody.velocity;
             var velocity = currentVelocity;
-            var time = distance.magnitude / intakeSpeed;
+            var time = distanceMagnitude / intakeSpeed;
 
-            Vector3.SmoothDamp(gamePiece.transform.position, target.position, ref velocity, time, intakeSpeed, Time.fixedDeltaTime);
+            Vector3.SmoothDamp(gamePiece.transform.position, goal, ref velocity, time, intakeSpeed, Time.fixedDeltaTime);
             var acceleration = (velocity - currentVelocity) / Time.fixedDeltaTime * intakeForce;
 
             // Apply axis locking
@@ -136,7 +132,6 @@ namespace RobotFramework.Controllers.GamePieceSystem
             gamePiece.rigidbody.AddForce(acceleration, forceMode);
             var rb = Utils.FindParentObjectComponent<Rigidbody>(target.gameObject);
             if (rb) rb.AddForceAtPosition(-acceleration, gamePiece.transform.position, forceMode);
-            distanceMagnitude = distance.magnitude;
 
             // Handle rotation
             if (rotationError > 0.1f && useRotation)
@@ -163,36 +158,17 @@ namespace RobotFramework.Controllers.GamePieceSystem
                 if (rb) ApplyTorqueAtPosition(rb, -angularAcceleration, gamePiece.transform.position);
             }
 
-            // Check completion
-            if (planarTolerance)
-            {
-                var worldDistance = target.position - gamePiece.transform.position;
-                var localDistance = Quaternion.Inverse(target.transform.rotation) * worldDistance;
+            return result;
+        }
 
-                if (Mathf.Abs(localDistance.x) <= boxExtents.x / 2 &&
-                    Mathf.Abs(localDistance.y) <= boxExtents.y / 2 &&
-                    Mathf.Abs(localDistance.z) <= boxExtents.z / 2)
-                {
-                    return 1;
-                }
+        private static int CheckPlanarRange(Vector3 localDistance, Vector3 boxExtents, float maxDistance)
+        {
+            var offset = new Vector3(Mathf.Abs(localDistance.x), Mathf.Abs(localDistance.y), Mathf.Abs(localDistance.z));
+            var halfSize = boxExtents * 0.5f;
+            if (offset.x <= halfSize.x && offset.y <= halfSize.y && offset.z <= halfSize.z) return 1;
 
-                var scaledBoxSize = boxExtents * maxDistance;
-                if (Mathf.Abs(localDistance.x) < scaledBoxSize.x &&
-                    Mathf.Abs(localDistance.y) < scaledBoxSize.y &&
-                    Mathf.Abs(localDistance.z) < scaledBoxSize.z)
-                {
-                    return 0;
-                }
-
-                return -1;
-            }
-
-            if (distance.magnitude <= accuracy)
-                return 1;
-            else if (distance.magnitude < maxDistance)
-                return 0;
-            else
-                return -1;
+            var limit = boxExtents * maxDistance;
+            return offset.x < limit.x && offset.y < limit.y && offset.z < limit.z ? 0 : -1;
         }
 
         public static MoSimResult<int> MoveTo<TData>(
@@ -205,8 +181,27 @@ namespace RobotFramework.Controllers.GamePieceSystem
             out float distanceMagnitude) where TData : IGamePieceData
         {
             var version = MoSim.ActiveVersion;
-            return MoSimResult<int>.Success(MoveToV1(gamePiece, gamePieceData, target, speed, angularSpeed, out distance,
-                out distanceMagnitude));
+            return MoSimResult<int>.Success(MoveToV1(gamePiece, gamePieceData, target, speed, angularSpeed,
+                GamePieceRegion.None, out distance, out distanceMagnitude));
+        }
+
+        /// <summary>
+        /// Moves toward the nearest position <paramref name="allowedRegion"/> permits instead of the
+        /// target itself. An unset region is the exact target, so this behaves like the overload above.
+        /// </summary>
+        public static MoSimResult<int> MoveTo<TData>(
+            GamePiece<TData> gamePiece,
+            TData gamePieceData,
+            Transform target,
+            float speed,
+            float angularSpeed,
+            GamePieceRegion allowedRegion,
+            out Vector3 distance,
+            out float distanceMagnitude) where TData : IGamePieceData
+        {
+            var version = MoSim.ActiveVersion;
+            return MoSimResult<int>.Success(MoveToV1(gamePiece, gamePieceData, target, speed, angularSpeed,
+                allowedRegion, out distance, out distanceMagnitude));
         }
 
         /// <summary>
@@ -234,14 +229,19 @@ namespace RobotFramework.Controllers.GamePieceSystem
             Transform target,
             float speed,
             float angularSpeed,
+            GamePieceRegion allowedRegion,
             out Vector3 distance,
             out float distanceMagnitude) where TData : IGamePieceData
         {
-            speed *= 0.0254f;
+            speed *= GamePieceRegion.InchesToMeters;
             var state = GetState(gamePiece.gameObject.GetInstanceID());
 
             if (speed == 0)
             {
+                var position = allowedRegion.Clamp(target, gamePiece.transform.position);
+                gamePiece.transform.position = position;
+                gamePiece.rigidbody.position = position;
+                gamePiece.rigidbody.velocity = Vector3.zero;
                 gamePiece.transform.rotation = ResolveTargetRotation(
                     gamePiece.transform.rotation, target.rotation, gamePieceData);
                 gamePiece.rigidbody.rotation = gamePiece.transform.rotation;
@@ -257,7 +257,11 @@ namespace RobotFramework.Controllers.GamePieceSystem
                 state.StartPosition = gamePiece.transform.localPosition;
             }
 
-            distance = gamePiece.transform.parent.InverseTransformPoint(target.position) - state.StartPosition;
+            // An allowed region makes the goal the closest spot it permits to where the piece already
+            // is, so a piece inside the volume stops instead of sliding to the one exact target.
+            var parent = gamePiece.transform.parent;
+            var goal = allowedRegion.Clamp(target, parent.TransformPoint(state.StartPosition));
+            distance = parent.InverseTransformPoint(goal) - state.StartPosition;
             var parentPosition = gamePiece.transform.parent.position;
             var maxStep = speed * Time.fixedDeltaTime;
             distanceMagnitude = distance.magnitude;
@@ -287,7 +291,7 @@ namespace RobotFramework.Controllers.GamePieceSystem
             }
             gamePiece.rigidbody.rotation = gamePiece.transform.rotation;
 
-            if (distanceMagnitude <= 0.25f * 0.0254f)
+            if (distanceMagnitude <= 0.25f * GamePieceRegion.InchesToMeters)
             {
                 state.Moving = false;
                 return 1;
@@ -396,11 +400,6 @@ namespace RobotFramework.Controllers.GamePieceSystem
                 return angularVelocity;
             }
             return Vector3.zero;
-        }
-
-        private static Vector3 Difference(Vector3 a, Vector3 b)
-        {
-            return new Vector3(a.x - b.x, a.y - b.y, a.z - b.z);
         }
     }
 }

@@ -68,6 +68,12 @@ crashlytics-build.properties
 
 # Packed Addressables
 /[Aa]ssets/[Aa]ddressable[Aa]ssets[Dd]ata/*/*.bin*
+# Unity recreates these folder metadata files alongside local build state.
+/Assets/AddressableAssetsData.meta
+/Assets/AddressableAssetsData/Linux.meta
+/Assets/AddressableAssetsData/OSX.meta
+/Assets/AddressableAssetsData/WebGL.meta
+/Assets/AddressableAssetsData/Windows.meta
 
 # Temporary auto-generated Android Assets
 /[Aa]ssets/[Ss]treamingAssets/aa.meta

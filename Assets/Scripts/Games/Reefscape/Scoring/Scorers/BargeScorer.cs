@@ -84,7 +84,7 @@ namespace Games.Reefscape.Scoring.Scorers
                 }
             }
 
-            var results = Physics.OverlapBox(boxPosition, boxSize, boxRotation);
+            var results = PhysicsOverlap.Box(boxPosition, boxSize, boxRotation);
 
             // Build current set of algae colliders in the zone
             var currentAlgae = new HashSet<Collider>();

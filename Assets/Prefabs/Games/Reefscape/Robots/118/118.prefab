@@ -143637,6 +143637,7 @@ MonoBehaviour:
     _obfuscationKey: 10319992
     _encryptedValue: 1075519006
   maxOmega: 0
+  headingOffsetDegrees: 180
   motor:
     motorType: 1
     config:
@@ -143760,7 +143761,6 @@ MonoBehaviour:
   GyroRelativity: 0
   useVanity: 1
   gamePieceCollisionIgnoreExclusions: []
-  <CurrentSetpoint>k__BackingField: 4
   <CurrentCoralStationMode>k__BackingField:
     <DropType>k__BackingField: 0
     <DropDistance>k__BackingField: 1.45
@@ -143771,25 +143771,8 @@ MonoBehaviour:
     <RequireIntaking>k__BackingField: 1
     <TargetTransform>k__BackingField: {fileID: 0}
     <DrawDebugLines>k__BackingField: 0
-  controlledCoral: []
-  controlledAlgae: []
-  maxPushPenaltyThreshold: 1.5
-  minPushPenaltyTreshold: 0.5
-  coralPenaltyCooldown: 1
-  algaePenaltyCooldown: 1
-  coralPenaltyThreshold: 0
-  algaePenaltyThreshold: 0
   superCycler: 1
   bumperCollider: {fileID: 0}
-  robotRigidBody: {fileID: 0}
-  pushPenaltyScorer: {fileID: 0}
-  customDetectionSize: {x: 2, y: 2}
-  coralLayerMask:
-    serializedVersion: 2
-    m_Bits: 4294967295
-  algaeLayerMask:
-    serializedVersion: 2
-    m_Bits: 4294967295
   armJoint: {fileID: 2308857246648840076}
   elevator: {fileID: 8475364500188382562}
   intakeJoint: {fileID: 1461856001036155799}
@@ -144179,6 +144162,11 @@ MonoBehaviour:
   positionPredictionTime: 0.06
   positionBrakingSafetyFactor: 0.7
   recoveryThreshold: 4
+  useLegacyOffsets: 0
+  legacyOffset:
+    x: 0
+    y: 0
+    theta: 0
   x: 1.38
   y: 0.17
   positionTolerance: 0.14

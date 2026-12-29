@@ -103,9 +103,10 @@ namespace Editor
             if (ShowPendingMenu(sceneView, e)) return;
             if (!CompleteRightClick(sceneView, e)) return;
 
-            GameObject target = ColliderSelectMode.Enabled
-                ? ColliderSelectMode.Pick(HandleUtility.GUIPointToWorldRay(e.mousePosition))
-                : null;
+            var animationSource = AnimationPathEditor.SceneEditingSource;
+            GameObject target = animationSource ? animationSource.gameObject : null;
+            if (!target && ColliderSelectMode.Enabled)
+                target = ColliderSelectMode.Pick(HandleUtility.GUIPointToWorldRay(e.mousePosition));
             // The context menu must also work on meshes without a pickable collider.
             if (target == null) target = HandleUtility.PickGameObject(e.mousePosition, false);
             if (target == null) return;
@@ -113,7 +114,7 @@ namespace Editor
             Vector2 screenPosition = GUIUtility.GUIToScreenPoint(e.mousePosition);
             _rightClickHandled = true;
             e.Use();
-            if (!Selection.gameObjects.Contains(target)) Selection.activeGameObject = target;
+            if (!animationSource && !Selection.gameObjects.Contains(target)) Selection.activeGameObject = target;
 
             var pending = new PendingMenu
             {

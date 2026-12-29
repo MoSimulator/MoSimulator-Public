@@ -106,7 +106,7 @@ namespace FieldScripts
 
         private void CheckCoral(int index)
         {
-            foreach (var result in Physics.OverlapBox(troughCenters[index],
+            foreach (var result in PhysicsOverlap.Box(troughCenters[index],
                          troughBounds[index],
                          troughNormals[index]))
             {

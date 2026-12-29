@@ -5,25 +5,32 @@ using System.Threading;
 using Games.Rebuilt.Robots;
 using Unity.Collections;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace Games.Rebuilt.GamePieceSystem
 {
     /// <summary>
-    /// Allows bounded overlap on the upper surface of fuel touching the lower chassis.
-        /// Registration and snapshots run on the main thread; workers share synchronized fuel state.
-    /// This changes solver contacts, not collider geometry or wheel raycast results.
+    /// Preserves the smaller fuel-to-fuel contact radius and allows bounded overlap under the chassis.
+    /// Registration and snapshots run on the main thread; workers share synchronized fuel state.
     /// </summary>
     public sealed class RebuiltFuelContactModifier : IDisposable
     {
+        internal const float MaximumDepth = 0.1f;
+        private const float MinimumCrowdedDepth = 0.05f;
+        private const int FuelCountAtMinimumDepth = 8;
+
         private readonly Dictionary<int, FuelCollider[]> _fuelSlots = new();
+        private readonly Dictionary<int, FuelSpherePair> _fuelSpherePairs = new();
         private readonly Dictionary<int, FuelSolver> _fuelSolvers = new();
         private readonly Dictionary<int, RobotBody> _robotBodies = new();
         private readonly List<CompressionCeiling> _nextRobotRegions = new();
         private readonly List<BoxCollider> _chassisBounds = new();
+        private readonly HashSet<FuelContactState> _underChassisFuel = new();
+        private Collider[] _chassisOverlaps = new Collider[64];
         private readonly ConcurrentQueue<FuelSolver> _pendingSolvers = new();
         private readonly List<FuelSolver> _activeSolvers = new();
         private readonly List<int> _deadBodies = new();
-        private Dictionary<int, FuelShape> _fuelShapes = new();
+        private volatile Dictionary<int, FuelShape> _fuelShapes = new();
         private Dictionary<int, int> _robotRegionIndices = new();
         private CompressionCeiling[] _robotRegions = Array.Empty<CompressionCeiling>();
         private bool _dirty = true;
@@ -81,14 +88,23 @@ namespace Games.Rebuilt.GamePieceSystem
         private readonly struct FuelShape
         {
             public readonly float Radius;
+            public readonly float PairInset;
+            public readonly float ContactOffset;
             public readonly FuelContactState State;
 
-            public FuelShape(SphereCollider sphere, FuelContactState state)
+            public FuelShape(SphereCollider sphere, FuelContactState state, float pairInset)
             {
-                var scale = sphere.transform.lossyScale;
-                Radius = sphere.radius * Mathf.Max(Mathf.Abs(scale.x), Mathf.Abs(scale.y), Mathf.Abs(scale.z));
+                Radius = WorldRadius(sphere);
+                PairInset = pairInset;
+                ContactOffset = sphere.contactOffset;
                 State = state;
             }
+        }
+
+        private static float WorldRadius(SphereCollider sphere)
+        {
+            var scale = sphere.transform.lossyScale;
+            return sphere.radius * Mathf.Max(Mathf.Abs(scale.x), Mathf.Abs(scale.y), Mathf.Abs(scale.z));
         }
 
         private sealed class FuelContactState
@@ -221,14 +237,20 @@ namespace Games.Rebuilt.GamePieceSystem
             public readonly Vector3 Up;
             public readonly float Height;
             public readonly int RobotGroup;
+            public readonly float Depth;
+            public readonly float EdgeRelief;
+            public readonly float InverseDepth;
 
-            public CompressionCeiling(BoxCollider bounds)
+            public CompressionCeiling(BoxCollider bounds, float depth)
             {
                 var frame = bounds.transform;
                 Up = frame.up;
                 Vector3 top = frame.TransformPoint(bounds.center + Vector3.up * (bounds.size.y * 0.5f));
                 Height = Vector3.Dot(top, Up);
                 RobotGroup = bounds.GetInstanceID();
+                Depth = depth;
+                EdgeRelief = Mathf.Min(0.01f, depth * 0.25f);
+                InverseDepth = 1f / depth;
             }
         }
 
@@ -246,35 +268,63 @@ namespace Games.Rebuilt.GamePieceSystem
             }
         }
 
+        private sealed class FuelSpherePair
+        {
+            public readonly SphereCollider Primary;
+            public readonly SphereCollider Alternate;
+            private readonly int _selfLayer;
+            private readonly LayerMask _alternateExclusions;
+            private readonly bool _originalContactFlag;
+            private bool _compact;
+
+            public FuelSpherePair(SphereCollider primary, SphereCollider alternate)
+            {
+                Primary = primary;
+                Alternate = alternate;
+                _selfLayer = 1 << primary.gameObject.layer;
+                _alternateExclusions = alternate.excludeLayers;
+                _originalContactFlag = primary.hasModifiableContacts;
+            }
+
+            public void SetCompact(bool compact)
+            {
+                if (_compact == compact) return;
+                _compact = compact;
+                if (Primary)
+                {
+                    Primary.excludeLayers = compact
+                        ? Primary.excludeLayers.value & ~_selfLayer
+                        : Primary.excludeLayers.value | _selfLayer;
+                    Primary.hasModifiableContacts = compact || _originalContactFlag;
+                }
+                if (Alternate)
+                {
+                    if (!compact) Alternate.excludeLayers = _alternateExclusions;
+                    Alternate.enabled = !compact;
+                }
+            }
+        }
+
         private sealed class StepData
         {
-            public readonly Dictionary<int, FuelShape> FuelShapes;
             public readonly Dictionary<int, int> RobotRegionIndices;
             public readonly CompressionCeiling[] RobotRegions;
             public readonly Vector3 Up;
-            public readonly float Depth;
             public readonly float StartDot;
             public readonly float FrictionMultiplier;
             public readonly bool CompressedEdgeGlide;
-            public readonly float EdgeRelief;
             public readonly float InverseBlendRange;
-            public readonly float InverseDepth;
 
-            public StepData(Dictionary<int, FuelShape> fuelShapes,
-                Dictionary<int, int> robotRegionIndices, CompressionCeiling[] robotRegions, Vector3 up,
-                float depth, float startDot, float frictionMultiplier, bool compressedEdgeGlide)
+            public StepData(Dictionary<int, int> robotRegionIndices, CompressionCeiling[] robotRegions, Vector3 up,
+                float startDot, float frictionMultiplier, bool compressedEdgeGlide)
             {
-                FuelShapes = fuelShapes;
                 RobotRegionIndices = robotRegionIndices;
                 RobotRegions = robotRegions;
                 Up = up;
-                Depth = depth;
                 StartDot = startDot;
                 FrictionMultiplier = frictionMultiplier;
                 CompressedEdgeGlide = compressedEdgeGlide;
-                EdgeRelief = Mathf.Min(0.01f, depth * 0.25f);
                 InverseBlendRange = 1f / (1f - startDot);
-                InverseDepth = depth > 0f ? 1f / depth : 0f;
             }
         }
 
@@ -283,16 +333,18 @@ namespace Games.Rebuilt.GamePieceSystem
             public readonly ModifiableContactPair Pair;
             public readonly FuelShape Fuel;
             public readonly CompressionCeiling Region;
+            public readonly int FirstContact;
             public readonly int RobotCollider;
             public readonly float Direction;
             public readonly Quaternion InverseRobotRotation;
 
             public PreparedPair(ModifiableContactPair pair, FuelShape fuel, CompressionCeiling region,
-                bool fuelFirst, bool ccd)
+                int firstContact, bool fuelFirst, bool ccd)
             {
                 Pair = pair;
                 Fuel = fuel;
                 Region = region;
+                FirstContact = firstContact;
                 RobotCollider = fuelFirst ? pair.otherColliderInstanceID : pair.colliderInstanceID;
                 Direction = (fuelFirst ? -1f : 1f) * (ccd ? -1f : 1f);
                 InverseRobotRotation = Quaternion.Inverse(fuelFirst ? pair.otherRotation : pair.rotation);
@@ -316,6 +368,8 @@ namespace Games.Rebuilt.GamePieceSystem
             Physics.ContactModifyEvent -= ModifyContacts;
             Physics.ContactModifyEventCCD -= ModifyCCDContacts;
             _enabled = false;
+            foreach (var pair in _fuelSpherePairs.Values) pair.SetCompact(false);
+            _dirty = true;
         }
 
         private void SetContactsActive(bool active)
@@ -349,12 +403,40 @@ namespace Games.Rebuilt.GamePieceSystem
                 owned.Add(new FuelCollider(collider, solver.State));
             }
             _fuelSlots.Add(slot, owned.ToArray());
+            if (owned.Count == 2)
+            {
+                var first = owned[0].Collider;
+                var second = owned[1].Collider;
+                int alternateLayer = LayerMask.NameToLayer("GamePieceAlt");
+                if (first.gameObject.layer == alternateLayer) (first, second) = (second, first);
+                if (CanUseOneSphere(first, second, alternateLayer))
+                    _fuelSpherePairs.Add(slot, new FuelSpherePair(first, second));
+            }
             _fuelSolvers.Add(slot, solver);
             _dirty = true;
         }
 
+        private static bool CanUseOneSphere(SphereCollider primary, SphereCollider alternate, int alternateLayer)
+        {
+            // Match the complementary filters in current and embedded copies of the Fuel prefab.
+            int primaryLayer = primary.gameObject.layer;
+            return alternateLayer >= 0 && primary.enabled && alternate.enabled &&
+                primaryLayer == LayerMask.NameToLayer("GamePiece1") &&
+                alternate.gameObject.layer == alternateLayer &&
+                primary.excludeLayers.value == (1 << primaryLayer) &&
+                alternate.excludeLayers.value == (1 << alternateLayer) - 1 &&
+                primary.includeLayers.value == 0 && alternate.includeLayers.value == 0 &&
+                primary.layerOverridePriority == 0 && alternate.layerOverridePriority == 0 &&
+                !alternate.hasModifiableContacts && primary.providesContacts == alternate.providesContacts &&
+                primary.sharedMaterial == alternate.sharedMaterial &&
+                primary.contactOffset == alternate.contactOffset &&
+                primary.transform.TransformPoint(primary.center) == alternate.transform.TransformPoint(alternate.center) &&
+                WorldRadius(primary) > WorldRadius(alternate);
+        }
+
         public void UnregisterFuel(int slot)
         {
+            if (_fuelSpherePairs.Remove(slot, out var pair)) pair.SetCompact(false);
             if (_fuelSolvers.TryGetValue(slot, out var solver))
             {
                 solver.Unregister();
@@ -395,10 +477,12 @@ namespace Games.Rebuilt.GamePieceSystem
         public void PrepareStep(Vector3 gravity, float depth, float startDot, float frictionMultiplier = 6f,
             bool compressedEdgeGlide = true)
         {
+            if (!_enabled) return;
+            if (_dirty) RefreshFuelShapes();
             _stepEpoch = unchecked(_stepEpoch + 1);
-            depth = Mathf.Clamp(depth, 0f, 0.05f);
+            depth = Mathf.Clamp(depth, 0f, MaximumDepth);
             Vector3 up = -gravity.normalized;
-            bool active = _enabled && depth > 0f && up.sqrMagnitude > 0f;
+            bool active = depth > 0f && up.sqrMagnitude > 0f;
             if (!active)
             {
                 bool wasActive = _contactsActive;
@@ -457,36 +541,107 @@ namespace Games.Rebuilt.GamePieceSystem
             _nextRobotRegions.Clear();
             for (int i = 0; i < _chassisBounds.Count; i++)
             {
-                var region = new CompressionCeiling(_chassisBounds[i]);
+                var chassis = _chassisBounds[i];
+                var region = new CompressionCeiling(chassis, DepthUnderChassis(chassis, depth));
                 _nextRobotRegions.Add(region);
                 if (i >= _robotRegions.Length || _robotRegions[i].RobotGroup != region.RobotGroup ||
-                    _robotRegions[i].Up != region.Up || _robotRegions[i].Height != region.Height)
+                    _robotRegions[i].Up != region.Up || _robotRegions[i].Height != region.Height ||
+                    _robotRegions[i].Depth != region.Depth)
                     regionsChanged = true;
             }
-            if (_dirty)
-            {
-                // Never mutate a snapshot after publishing it: callbacks may run on multiple workers.
-                _fuelShapes = new Dictionary<int, FuelShape>();
-                foreach (var colliders in _fuelSlots.Values)
-                    foreach (var collider in colliders)
-                        if (collider.Collider) _fuelShapes[collider.Id] = new FuelShape(collider.Collider, collider.State);
-                _dirty = false;
-            }
 
-            // Horizontal driving does not change these planes. Publish only when a plane or registration changes.
             if (regionsChanged)
                 _robotRegions = _nextRobotRegions.ToArray();
 
             startDot = Mathf.Clamp(startDot, 0f, 0.95f);
             frictionMultiplier = Mathf.Clamp(frictionMultiplier, 1f, 12f);
             var previous = _step;
-            if (previous != null && previous.FuelShapes == _fuelShapes && previous.RobotRegions == _robotRegions &&
+            if (previous != null && previous.RobotRegions == _robotRegions &&
                 previous.RobotRegionIndices == _robotRegionIndices &&
                 previous.CompressedEdgeGlide == compressedEdgeGlide &&
-                previous.Up == up && previous.Depth == depth && previous.StartDot == startDot &&
+                previous.Up == up && previous.StartDot == startDot &&
                 previous.FrictionMultiplier == frictionMultiplier) return;
-            _step = new StepData(_fuelShapes, _robotRegionIndices, _robotRegions, up, depth, startDot,
+            _step = new StepData(_robotRegionIndices, _robotRegions, up, startDot,
                 frictionMultiplier, compressedEdgeGlide);
+        }
+
+        private void RefreshFuelShapes()
+        {
+            // Publish an immutable snapshot even when chassis compression is turned off.
+            var shapes = new Dictionary<int, FuelShape>(_fuelSlots.Count);
+            bool useSingleSphere = CanCompactFuelSlots();
+            foreach (var slot in _fuelSlots)
+            {
+                _fuelSpherePairs.TryGetValue(slot.Key, out var pair);
+                bool compact = useSingleSphere && pair != null && pair.Primary && pair.Alternate;
+                pair?.SetCompact(compact);
+
+                foreach (var collider in slot.Value)
+                {
+                    if (!collider.Collider || (compact && collider.Collider == pair.Alternate)) continue;
+                    float inset = compact && collider.Collider == pair.Primary
+                        ? WorldRadius(pair.Primary) - WorldRadius(pair.Alternate)
+                        : 0f;
+                    shapes[collider.Id] = new FuelShape(collider.Collider, collider.State, inset);
+                }
+            }
+            _fuelShapes = shapes;
+            _dirty = false;
+        }
+
+        private bool CanCompactFuelSlots()
+        {
+            // Keep the authored filters if any custom piece still uses one of the split fuel layers.
+            int primaryLayer = LayerMask.NameToLayer("GamePiece1");
+            int alternateLayer = LayerMask.NameToLayer("GamePieceAlt");
+            if (primaryLayer < 0 || alternateLayer < 0 ||
+                Physics.GetIgnoreLayerCollision(primaryLayer, primaryLayer) !=
+                Physics.GetIgnoreLayerCollision(alternateLayer, alternateLayer)) return false;
+            foreach (var slot in _fuelSlots)
+            {
+                if (_fuelSpherePairs.ContainsKey(slot.Key)) continue;
+                foreach (var entry in slot.Value)
+                    if (entry.Collider && entry.Collider.enabled &&
+                        (entry.Collider.gameObject.layer == primaryLayer || entry.Collider.gameObject.layer == alternateLayer))
+                        return false;
+            }
+            return true;
+        }
+
+        private float DepthUnderChassis(BoxCollider chassis, float depth)
+        {
+            if (depth <= MinimumCrowdedDepth || _fuelShapes.Count == 0) return depth;
+
+            // Query the lower half of the chassis footprint and the clearance immediately below it.
+            // Freeze the result before physics so all contact batches use the same depth for this robot.
+            var frame = chassis.transform;
+            Vector3 scale = frame.lossyScale;
+            Vector3 halfExtents = Vector3.Scale(chassis.size * 0.5f,
+                new Vector3(Mathf.Abs(scale.x), Mathf.Abs(scale.y), Mathf.Abs(scale.z)));
+            Vector3 midpoint = frame.TransformPoint(chassis.center);
+            halfExtents.y = (halfExtents.y + depth) * 0.5f;
+            Vector3 center = midpoint - frame.up * halfExtents.y;
+            var physics = chassis.gameObject.scene.GetPhysicsScene();
+            int count = physics.OverlapBox(center, halfExtents, _chassisOverlaps, frame.rotation,
+                Physics.AllLayers, QueryTriggerInteraction.Ignore);
+            while (count == _chassisOverlaps.Length)
+            {
+                _chassisOverlaps = new Collider[count * 2];
+                count = physics.OverlapBox(center, halfExtents, _chassisOverlaps, frame.rotation,
+                    Physics.AllLayers, QueryTriggerInteraction.Ignore);
+            }
+
+            for (int i = 0; i < count; i++)
+            {
+                var collider = _chassisOverlaps[i];
+                if (_fuelShapes.TryGetValue(collider.GetInstanceID(), out var fuel) &&
+                    Vector3.Dot(collider.bounds.center - midpoint, frame.up) <= 0f)
+                    _underChassisFuel.Add(fuel.State);
+            }
+            float crowding = (_underChassisFuel.Count - 1f) / (FuelCountAtMinimumDepth - 1);
+            _underChassisFuel.Clear();
+            Array.Clear(_chassisOverlaps, 0, count);
+            return Mathf.Lerp(depth, MinimumCrowdedDepth, crowding);
         }
 
         private void ModifyContacts(PhysicsScene scene, NativeArray<ModifiableContactPair> pairs)
@@ -502,30 +657,60 @@ namespace Games.Rebuilt.GamePieceSystem
         private void Modify(NativeArray<ModifiableContactPair> pairs, bool ccd)
         {
             var step = _step;
-            if (step == null || step.Depth <= 0f || step.Up.sqrMagnitude == 0f) return;
+            var shapes = _fuelShapes;
+            if (shapes.Count == 0) return;
             int epoch = Volatile.Read(ref _stepEpoch);
             // A callback's scratch list belongs to this worker thread and never escapes the call.
             // Classify once, keeping both phases so edge contacts can use later support contacts.
-            var prepared = _pairBuffer ??= new List<PreparedPair>();
-            prepared.Clear();
+            List<PreparedPair> prepared = null;
             try
             {
                 foreach (var pair in pairs)
                 {
-                    bool fuelFirst = step.FuelShapes.TryGetValue(pair.colliderInstanceID, out var firstFuel);
-                    bool fuelSecond = step.FuelShapes.TryGetValue(pair.otherColliderInstanceID, out var secondFuel);
-                    if (fuelFirst == fuelSecond) continue;
+                    bool fuelFirst = shapes.TryGetValue(pair.colliderInstanceID, out var firstFuel);
+                    bool fuelSecond = shapes.TryGetValue(pair.otherColliderInstanceID, out var secondFuel);
+                    if (fuelFirst && fuelSecond)
+                    {
+                        if (firstFuel.PairInset > 0f && secondFuel.PairInset > 0f)
+                            ModifyFuelPair(pair, firstFuel, secondFuel);
+                        continue;
+                    }
+                    if (step == null || fuelFirst == fuelSecond) continue;
                     int robotId = fuelFirst ? pair.otherBodyInstanceID : pair.bodyInstanceID;
                     if (!step.RobotRegionIndices.TryGetValue(robotId, out int regionIndex)) continue;
+
+                    // Hopper contacts sit above the chassis ceiling. Filter them before
+                    // preparing a rotation or looking up the fuel's edge support state.
+                    var region = step.RobotRegions[regionIndex];
+                    int firstContact = 0;
+                    int contactCount = pair.contactCount;
+                    while (firstContact < contactCount &&
+                        Vector3.Dot(pair.GetPoint(firstContact), region.Up) > region.Height)
+                        firstContact++;
+                    if (firstContact == contactCount) continue;
+
+                    prepared ??= _pairBuffer ??= new List<PreparedPair>();
                     prepared.Add(new PreparedPair(pair, fuelFirst ? firstFuel : secondFuel,
-                        step.RobotRegions[regionIndex], fuelFirst, ccd));
+                        region, firstContact, fuelFirst, ccd));
                 }
-                ModifyPrepared(prepared, step, epoch);
+                if (prepared != null) ModifyPrepared(prepared, step, epoch);
             }
             finally
             {
                 // Do not retain contact pointers or fuel states between physics callbacks.
-                prepared.Clear();
+                prepared?.Clear();
+            }
+        }
+
+        private static void ModifyFuelPair(ModifiableContactPair pair, FuelShape first, FuelShape second)
+        {
+            float inset = first.PairInset + second.PairInset;
+            float contactLimit = first.ContactOffset + second.ContactOffset;
+            for (int contact = 0; contact < pair.contactCount; contact++)
+            {
+                float separation = pair.GetSeparation(contact) + inset;
+                if (separation > contactLimit) pair.IgnoreContact(contact);
+                else pair.SetSeparation(contact, separation);
             }
         }
 
@@ -544,15 +729,16 @@ namespace Games.Rebuilt.GamePieceSystem
                 int support = step.CompressedEdgeGlide ? fuel.State.PressedSupport(epoch, region.RobotGroup, out supportNormal) : 0;
                 Quaternion inverseRobotRotation = prepared.InverseRobotRotation;
                 // Edge-only clearance is capped at 1 cm and does not alter the overhead support.
-                float capHeight = Mathf.Max(fuel.Radius * 0.1f, fuel.Radius - step.Depth - step.EdgeRelief);
+                float capHeight = Mathf.Max(fuel.Radius * 0.1f, fuel.Radius - region.Depth - region.EdgeRelief);
 
                 // Discrete normals point from collider 2 to collider 1. CCD reports the reverse.
                 float direction = prepared.Direction;
-                for (int i = 0; i < pair.contactCount; i++)
+                for (int i = prepared.FirstContact; i < pair.contactCount; i++)
                 {
                     // An upward-facing fuel contact also occurs inside a packed hopper. Only the
                     // lower chassis may compress fuel; force direction cannot distinguish those cases.
-                    if (Vector3.Dot(pair.GetPoint(i), region.Up) > region.Height) continue;
+                    if (i != prepared.FirstContact && Vector3.Dot(pair.GetPoint(i), region.Up) > region.Height)
+                        continue;
                     Vector3 normal = pair.GetNormal(i) * direction;
                     float alignment = Vector3.Dot(normal, step.Up);
                     float separation = pair.GetSeparation(i);
@@ -583,11 +769,11 @@ namespace Games.Rebuilt.GamePieceSystem
                         float blend = Mathf.Clamp01((alignment - step.StartDot) * step.InverseBlendRange);
                         blend = blend * blend * (3f - 2f * blend);
                         if (blend <= 0f) continue;
-                        adjustedSeparation = separation + step.Depth * blend;
+                        adjustedSeparation = separation + region.Depth * blend;
                     }
                     // Measure real overlap before adding the allowance. Scaling the already combined
                     // coefficients preserves each material pair and keeps static/sliding friction in step.
-                    float compression = Mathf.Clamp01(-frictionSeparation * step.InverseDepth);
+                    float compression = Mathf.Clamp01(-frictionSeparation * region.InverseDepth);
                     float frictionScale = Mathf.Lerp(1f, step.FrictionMultiplier, compression);
                     if (frictionScale > 1f)
                     {
@@ -607,11 +793,11 @@ namespace Games.Rebuilt.GamePieceSystem
                 var region = prepared.Region;
                 float direction = prepared.Direction;
                 Quaternion inverseRobotRotation = prepared.InverseRobotRotation;
-                for (int i = 0; i < pair.contactCount; i++)
+                for (int i = prepared.FirstContact; i < pair.contactCount; i++)
                 {
-                    if (Vector3.Dot(pair.GetPoint(i), region.Up) > region.Height ||
+                    if ((i != prepared.FirstContact && Vector3.Dot(pair.GetPoint(i), region.Up) > region.Height) ||
                         Vector3.Dot(pair.GetNormal(i) * direction, step.Up) < 0.98f ||
-                        pair.GetSeparation(i) > -step.Depth * 0.5f) continue;
+                        pair.GetSeparation(i) > -region.Depth * 0.5f) continue;
                     prepared.Fuel.State.MarkPressed(epoch, region.RobotGroup,
                         prepared.RobotCollider, -pair.GetSeparation(i), inverseRobotRotation * (pair.GetNormal(i) * direction));
                     break;
@@ -623,6 +809,7 @@ namespace Games.Rebuilt.GamePieceSystem
         {
             Disable();
             _fuelSlots.Clear();
+            _fuelSpherePairs.Clear();
             _fuelSolvers.Clear();
             _robotBodies.Clear();
             _nextRobotRegions.Clear();

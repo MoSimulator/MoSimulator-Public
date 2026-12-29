@@ -65,6 +65,17 @@ namespace RobotFramework
 
         public float RotationSpeedMultiplier { get; set; } = 0.6f;
 
+        /// <summary>
+        /// How this robot's driver drives: their profile's tuning for the keyboard or for controllers,
+        /// whichever they last drove with. The speed, exponent and brake properties above are set from it.
+        /// </summary>
+        public DriveTuning Tuning { get; private set; } = new();
+
+        /// <summary>Whether this robot's profile points it with the right stick; see <see cref="DriveTuning.TurnToHeading"/>.</summary>
+        public bool TurnToHeading { get; private set; }
+
+        private bool _drivingWithController;
+
         public float ControllerRumbleStrength { get; set; } = 0.5f;
 
         public bool ControllerRumbleEnabled { get; set; } = true;
@@ -106,6 +117,43 @@ namespace RobotFramework
         public GameObject PreloadGamePiece { get; set; }
 
         private PlayerInput _playerInput;
+        private InputDevice _lastDriveInputDevice;
+
+        private void TrackDriveInput(InputAction.CallbackContext context)
+        {
+            if (context.performed && (context.action == TranslateAction || context.action == RotateAction))
+                _lastDriveInputDevice = context.control.device;
+        }
+
+        private static InputControl FindPressedDrivingKey(InputAction action)
+        {
+            foreach (var control in action.controls)
+                if (control.device is Keyboard && control is UnityEngine.InputSystem.Controls.ButtonControl button && button.isPressed)
+                    return control;
+            return null;
+        }
+
+        /// <summary>Reads only this player's stick; keyboard driving always keeps rate steering.</summary>
+        public bool TryReadHeadingStick(out Vector2 stick)
+        {
+            stick = Vector2.zero;
+            if (TranslateAction == null || !TranslateAction.enabled || RotateAction == null || !RotateAction.enabled)
+                return false;
+            // Inspect bound keys too: equal-strength gamepad input can win action disambiguation.
+            var pressedKey = FindPressedDrivingKey(TranslateAction) ?? FindPressedDrivingKey(RotateAction);
+            if (pressedKey != null)
+            {
+                _lastDriveInputDevice = pressedKey.device;
+                return false;
+            }
+
+            var pad = ResolvePairedGamepad();
+            if (pad == null || !pad.added) return false;
+            stick = pad.rightStick.ReadValue(); // Includes the Input System's radial stick deadzone.
+            // Vertical stick movement need not trigger the existing scalar Rotate action.
+            if (stick.sqrMagnitude > 0.04f) _lastDriveInputDevice = pad;
+            return _lastDriveInputDevice is Gamepad;
+        }
         protected InputActionMap InputActionMap;
 
         /// <summary>Gets the translate/movement input action.</summary>
@@ -135,6 +183,12 @@ namespace RobotFramework
         public InputAction DriveSpeed3Action { get; private set; }
 
         public PlayerDevice SelectedDevice { get; set; } = PlayerDevice.Keyboard;
+
+        /// <summary>The keybind profile this robot's player drives with.</summary>
+        public string BindingProfile { get; private set; } = BindingProfiles.Default;
+
+        /// <summary>This robot's own copy of its actions, so its player's binds touch no one else's.</summary>
+        private InputActionAsset _ownActions;
         
         [Header("Default Spawn")]
         [SerializeField]
@@ -259,6 +313,8 @@ namespace RobotFramework
                 DelayedStart();
                 return;
             }
+
+            FollowDrivingDevice();
 
             if (RestartAction.triggered && !BaseGameManager.Instance.IsResetting)
             {
@@ -405,9 +461,65 @@ namespace RobotFramework
             return MoSimResult<MoSimLib.Void>.Success(default);
         }
 
+        /// <summary>Drives with this keybind profile's binds, and keeps to them if they change mid-match.</summary>
+        public void SetBindingProfile(string profile)
+        {
+            BindingProfile = BindingProfiles.Resolve(profile);
+            ApplyBindingProfile();
+            ApplyTuning();
+        }
+
+        private void ApplyBindingProfile()
+        {
+            if (_playerInput != null && _playerInput.actions != null)
+            {
+                BindingProfiles.Apply(_playerInput.actions, SettingsAccess.ResolveSelectedGameGuid(), BindingProfile);
+            }
+        }
+
+        private void OnBindingProfilesChanged(string profile)
+        {
+            if (BindingProfiles.Resolve(BindingProfile) != BindingProfile || profile == BindingProfile)
+            {
+                BindingProfile = BindingProfiles.Resolve(BindingProfile);
+                ApplyBindingProfile();
+                ApplyTuning();
+            }
+        }
+
+        /// <summary>Takes the tuning for the device being driven with from this robot's profile.</summary>
+        private void ApplyTuning()
+        {
+            Tuning = BindingProfiles.Tuning(BindingProfile, _drivingWithController);
+            MoveSpeedMultiplier = Tuning.MoveSpeed;
+            MoveSpeedExponent = Tuning.MoveExponent;
+            BrakeTime = Tuning.BrakeTime;
+            RotationSpeedMultiplier = Tuning.TurnSpeed;
+            // Read from the controller tuning whichever device is in use: the stick switches it on as it moves.
+            TurnToHeading = BindingProfiles.Tuning(BindingProfile, true).TurnToHeading;
+        }
+
+        /// <summary>
+        /// Switches tuning when the driver goes from the keyboard to a controller or back. Only the drive
+        /// and turn inputs count, and only while in use, which is when the device behind them is known.
+        /// </summary>
+        private void FollowDrivingDevice()
+        {
+            var device = TranslateAction?.activeControl?.device ?? RotateAction?.activeControl?.device;
+            if (device == null) return;
+
+            var controller = device is not Keyboard and not Mouse;
+            if (controller == _drivingWithController) return;
+
+            _drivingWithController = controller;
+            ApplyTuning();
+        }
+
         private void SetCoopDeviceV1(PlayerDevice playerDevice)
         {
             SelectedDevice = playerDevice;
+            _drivingWithController = playerDevice != PlayerDevice.Keyboard;
+            ApplyTuning();
             if (RobotCount > 1) ApplyDeviceScope();
         }
 
@@ -465,22 +577,27 @@ namespace RobotFramework
             {
                 Debug.LogError("PlayerInput component not found on Robot.");
             }
+            else if (_playerInput.actions == null)
+            {
+                Debug.LogError("No InputActionAsset found in PlayerInput.");
+            }
             else
             {
+                // The first player would otherwise drive with the project's own actions, the ones the keybind
+                // settings edit, so editing another profile would change this robot's binds.
+                _ownActions = Instantiate(_playerInput.actions);
+                _playerInput.actions = _ownActions;
+                if (_playerInput.currentActionMap == null && !string.IsNullOrEmpty(_playerInput.defaultActionMap))
+                {
+                    _playerInput.SwitchCurrentActionMap(_playerInput.defaultActionMap);
+                }
+
                 InputActionMap = _playerInput.currentActionMap;
                 if (InputActionMap == null)
                     Debug.LogError("No current Action Map found in PlayerInput.");
 
-                var inputActionAsset = _playerInput.actions;
-                if (inputActionAsset == null)
-                {
-                    Debug.LogError("No InputActionAsset found in PlayerInput.");
-                }
-                else
-                {
-                    TryLoadBindingOverrides(inputActionAsset, false);
-                    TryLoadBindingOverrides(inputActionAsset, true);
-                }
+                ApplyBindingProfile();
+                BindingProfiles.Changed += OnBindingProfilesChanged;
             }
 
             if (RobotGamePieceControllerBase == null)
@@ -491,27 +608,6 @@ namespace RobotFramework
             Utils.TryGetAddComponent<CustomRigidbodyInterpolation>(gameObject);
             Utils.TryGetAddComponent<JointStackStabilizer>(gameObject);
             Utils.TryGetAddComponent<RSLController>(gameObject);
-        }
-
-        private static void TryLoadBindingOverrides(InputActionAsset asset, bool isOtherControls)
-        {
-            var json = SettingsAccess.ReadBindingOverrides(isOtherControls);
-            if (string.IsNullOrEmpty(json)) return;
-
-            var sanitized = SettingsAccess.SanitizeBindingOverridesJson(json, out var droppedCount);
-            if (droppedCount > 0)
-                SettingsAccess.WriteBindingOverrides(isOtherControls, sanitized);
-            if (string.IsNullOrEmpty(sanitized)) return;
-
-            try
-            {
-                asset.LoadBindingOverridesFromJson(sanitized, removeExisting: false);
-            }
-            catch (Exception e)
-            {
-                Debug.LogWarning(
-                    $"Failed to apply rebind overrides ({(isOtherControls ? "controller" : "keyboard")}): {e.Message}");
-            }
         }
 
         /// <summary>
@@ -537,6 +633,8 @@ namespace RobotFramework
 
             // Lets the match record whether the driver used a keyboard or a controller.
             MatchInputTracker.Observe(InputActionMap);
+            InputActionMap.actionTriggered -= TrackDriveInput;
+            InputActionMap.actionTriggered += TrackDriveInput;
 
             InputSystem.onDeviceChange -= OnInputDeviceChange;
             InputSystem.onDeviceChange += OnInputDeviceChange;
@@ -576,11 +674,19 @@ namespace RobotFramework
             }
         }
 
+        /// <summary>
+        /// Limits the robot to one binding group, the one the keybind settings edit, whatever its prefab names:
+        /// other groups hold the defaults from before keybind profiles, which would otherwise stay live too.
+        /// </summary>
         private void ApplyControlSchemeBindingMask()
         {
-            var schemeName = _playerInput?.defaultControlScheme;
             var asset = _playerInput?.actions;
-            if (string.IsNullOrEmpty(schemeName) || !asset) return;
+            if (!asset) return;
+
+            var schemeName = asset.controlSchemes.Any(scheme => scheme.name == BindingProfiles.Group)
+                ? BindingProfiles.Group
+                : _playerInput.defaultControlScheme;
+            if (string.IsNullOrEmpty(schemeName)) return;
 
             foreach (var scheme in asset.controlSchemes.Where(scheme => scheme.name == schemeName))
             {
@@ -717,8 +823,14 @@ namespace RobotFramework
         /// </summary>
         private void OnDestroy()
         {
+            if (InputActionMap != null) InputActionMap.actionTriggered -= TrackDriveInput;
             InputSystem.onDeviceChange -= OnInputDeviceChange;
             MatchInputTracker.StopObserving(InputActionMap);
+            BindingProfiles.Changed -= OnBindingProfilesChanged;
+            if (_ownActions != null)
+            {
+                Destroy(_ownActions);
+            }
 
             if (_controllerRumbleRoutine != null)
             {

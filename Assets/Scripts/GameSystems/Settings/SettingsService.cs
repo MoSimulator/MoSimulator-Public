@@ -1,6 +1,8 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using GameSystems.Modding;
 using MoSimCore.GameSelection;
 using MoSimCore.Settings;
 using UnityEngine;
@@ -8,13 +10,12 @@ using UnityEngine.Audio;
 
 namespace GameSystems.Settings
 {
-    public class SettingsService : MonoBehaviour
+    public class SettingsService : MonoBehaviour, BindingProfiles.IStore
     {
         private const int CurrentSettingsVersion = 4;
         private const string AppSettingsFileName = "AppSettings.json";
         private const string LegacySettingsFileName = "GameSettings.json";
         private const float MinVolume = 0.0001f;
-        private const float MinDrivePercent = 0f;
 
         private static readonly int[] FpsTargets = { 30, 60, 90, 144, 200, -1 };
 
@@ -72,16 +73,49 @@ namespace GameSystems.Settings
             if (!hasFocus) Save();
         }
 
-        public void Save()
+        /// <summary>
+        /// Writes the settings via a temporary file, so the real one is only replaced once a complete copy exists.
+        /// Steam Cloud syncs this file, so a truncated one left by a crash would reset the settings on every machine
+        /// the player uses, not just this one.
+        /// </summary>
+        public void Save() => TrySave();
+
+        private bool TrySave()
         {
+            // Focus can go before the settings have loaded, and there is nothing to save yet.
+            if (AppSettings == null)
+            {
+                return false;
+            }
+
             Validate(AppSettings);
-            File.WriteAllText(AppSettingsPath, JsonUtility.ToJson(AppSettings, true));
+
+            var tempPath = AppSettingsPath + ".tmp";
+            try
+            {
+                File.WriteAllText(tempPath, JsonUtility.ToJson(AppSettings, true));
+                if (File.Exists(AppSettingsPath))
+                {
+                    File.Replace(tempPath, AppSettingsPath, null);
+                }
+                else
+                {
+                    File.Move(tempPath, AppSettingsPath);
+                }
+            }
+            catch (Exception e)
+            {
+                Debug.LogError($"[SettingsService]: Failed to save settings: {e.Message}");
+                return false;
+            }
 
             if (_deleteMigratedPlayerPrefsAfterSave)
             {
                 DeleteMigratedPlayerPrefs();
                 _deleteMigratedPlayerPrefsAfterSave = false;
             }
+
+            return true;
         }
 
         public void SaveSettings() => Save();
@@ -91,6 +125,25 @@ namespace GameSystems.Settings
             Validate(AppSettings);
             Apply(AppSettings);
             Save();
+        }
+
+        public bool TrySetQualityLevel(string qualityLevelName)
+        {
+            var qualityLevel = Array.FindIndex(QualitySettings.names,
+                name => string.Equals(name, qualityLevelName, StringComparison.OrdinalIgnoreCase));
+            if (qualityLevel < 0)
+            {
+                Debug.LogWarning($"Quality level '{qualityLevelName}' is not configured.");
+                return false;
+            }
+
+            if (AppSettings.QualityLevel != qualityLevel)
+            {
+                AppSettings.QualityLevel = qualityLevel;
+                ApplyAndSave();
+            }
+
+            return true;
         }
 
         public void ResetAll()
@@ -132,7 +185,7 @@ namespace GameSystems.Settings
 
         private void Load()
         {
-            _audioMixer = Resources.Load<AudioMixer>("Audio/MasterMixer");
+            _audioMixer = Resources.Load<AudioMixer>("MainAudioMixer");
             AppSettings = LoadAppSettings();
 
             Migrate(AppSettings);
@@ -149,31 +202,113 @@ namespace GameSystems.Settings
             SettingsAccess.SetBindingOverrides = SetBindingOverrides;
             SettingsAccess.ClearBindingOverrides = ClearBindingOverrides;
             SettingsAccess.GetSelectedControllerRebinding = () => AppSettings?.SelectedControllerRebinding ?? 0;
-            SettingsAccess.GetDriveActionKeyPercent = GetDriveActionKeyPercent;
-            SettingsAccess.GetActionKeyMode = GetActionKeyMode;
+            BindingProfiles.Store = this;
         }
 
-        private float GetDriveActionKeyPercent(int index)
+        IReadOnlyList<string> BindingProfiles.IStore.CustomProfiles => AppSettings.BindingProfiles;
+
+        string BindingProfiles.IStore.EditingProfile
         {
-            var entry = CurrentGameRebinds();
-            if (entry == null) return 1f;
-            switch (index)
+            get => AppSettings.EditingBindingProfile;
+            set
             {
-                case 0: return entry.DriveActionKey1Percent;
-                case 1: return entry.DriveActionKey2Percent;
-                case 2: return entry.DriveActionKey3Percent;
-                default: return 1f;
+                AppSettings.EditingBindingProfile = value ?? "";
+                Save();
             }
         }
 
-        private int GetActionKeyMode()
+        /// <summary>
+        /// The default profile's binds are the ones kept before profiles existed, in both of the fields used
+        /// then, so an older build reading the same file still finds them.
+        /// </summary>
+        string BindingProfiles.IStore.ReadOverrides(string gameGuid, string profile)
         {
-            return CurrentGameRebinds()?.ActionKeyMode ?? 0;
+            var entry = AppSettings.GetOrCreateGameRebinds(gameGuid);
+            if (string.IsNullOrEmpty(profile))
+            {
+                return string.IsNullOrEmpty(entry.Keyboard) ? entry.Controller : entry.Keyboard;
+            }
+
+            return entry.Profiles.Find(saved => saved.Name == profile)?.Overrides ?? "";
         }
 
-        private GameRebinds CurrentGameRebinds()
+        void BindingProfiles.IStore.WriteOverrides(string gameGuid, string profile, string json)
         {
-            return AppSettings?.GetOrCreateGameRebinds(SettingsAccess.ResolveSelectedGameGuid());
+            var entry = AppSettings.GetOrCreateGameRebinds(gameGuid);
+            if (string.IsNullOrEmpty(profile))
+            {
+                entry.Keyboard = entry.Controller = json;
+            }
+            else
+            {
+                var saved = entry.Profiles.Find(candidate => candidate.Name == profile);
+                if (saved == null)
+                {
+                    saved = new ProfileRebinds { Name = profile };
+                    entry.Profiles.Add(saved);
+                }
+
+                saved.Overrides = json;
+            }
+
+            Save();
+        }
+
+        void BindingProfiles.IStore.Create(string profile)
+        {
+            AppSettings.BindingProfiles.Add(profile);
+            if (TrySave()) return;
+
+            AppSettings.BindingProfiles.Remove(profile);
+            throw new IOException("Could not save the new binding profile.");
+        }
+
+        DriveTuning BindingProfiles.IStore.ReadTuning(string profile, bool controller)
+        {
+            var saved = AppSettings.GetOrCreateDriveTuning(profile);
+            return controller ? saved.Controller : saved.Keyboard;
+        }
+
+        void BindingProfiles.IStore.WriteTuning(string profile, bool controller, DriveTuning tuning)
+        {
+            var saved = AppSettings.GetOrCreateDriveTuning(profile);
+            if (controller) saved.Controller = tuning;
+            else saved.Keyboard = tuning;
+            Save();
+        }
+
+        void BindingProfiles.IStore.Delete(string profile)
+        {
+            var profiles = AppSettings.BindingProfiles;
+            var tunings = AppSettings.DriveTunings;
+            var editing = AppSettings.EditingBindingProfile;
+            var overrides = AppSettings.GameRebinds
+                .Where(game => game.Profiles.Exists(saved => saved.Name == profile))
+                .Select(game => (Game: game, Profiles: game.Profiles))
+                .ToList();
+
+            AppSettings.BindingProfiles = profiles.FindAll(name => name != profile);
+            AppSettings.DriveTunings = tunings.FindAll(saved => saved.Profile != profile);
+            foreach (var (game, savedProfiles) in overrides)
+            {
+                game.Profiles = savedProfiles.FindAll(saved => saved.Name != profile);
+            }
+
+            if (editing == profile)
+            {
+                AppSettings.EditingBindingProfile = "";
+            }
+
+            if (TrySave()) return;
+
+            AppSettings.BindingProfiles = profiles;
+            AppSettings.DriveTunings = tunings;
+            AppSettings.EditingBindingProfile = editing;
+            foreach (var (game, savedProfiles) in overrides)
+            {
+                game.Profiles = savedProfiles;
+            }
+            throw new IOException("Could not save the binding profile deletion.");
         }
 
         private AppSettings LoadAppSettings()
@@ -248,6 +383,7 @@ namespace GameSystems.Settings
         {
             ApplyGraphics(appSettings);
             ApplyAudio(appSettings);
+            ModCache.SetEnabled(appSettings.QuickLoadMods);
         }
 
         private static void ApplyGraphics(AppSettings appSettings)
@@ -260,9 +396,33 @@ namespace GameSystems.Settings
                 _ => Screen.fullScreenMode
             };
 
-            Screen.SetResolution(appSettings.ResolutionWidth, appSettings.ResolutionHeight, targetMode);
+            var (width, height) = FitToDisplay(appSettings.ResolutionWidth, appSettings.ResolutionHeight);
+            Screen.SetResolution(width, height, targetMode);
             ApplyFpsLimit(appSettings.FpsLimitIndex);
             QualitySettings.SetQualityLevel(appSettings.QualityLevel);
+        }
+
+        /// <summary>
+        /// The resolution to use on this display: the saved one, or the display's largest when the saved one is bigger.
+        /// Steam Cloud syncs the settings, so they can come from a machine with a bigger screen. The saved choice is
+        /// left as it is, for when the player is back on that machine. The editor and batch mode don't report the
+        /// real display, so there the saved one is used as is.
+        /// </summary>
+        private static (int Width, int Height) FitToDisplay(int width, int height)
+        {
+            var modes = Screen.resolutions;
+            if (Application.isEditor || Application.isBatchMode || modes.Length == 0)
+            {
+                return (width, height);
+            }
+
+            var largest = modes[0];
+            foreach (var mode in modes)
+            {
+                if (mode.width * mode.height > largest.width * largest.height) largest = mode;
+            }
+
+            return width > largest.width || height > largest.height ? (largest.width, largest.height) : (width, height);
         }
 
         private static void ApplyFpsLimit(int index)
@@ -287,7 +447,7 @@ namespace GameSystems.Settings
 
             if (_audioMixer == null)
             {
-                Debug.LogWarning("Master audio mixer was not found at Resources/Audio/MasterMixer.");
+                Debug.LogWarning("Audio mixer was not found at Resources/MainAudioMixer.");
                 return;
             }
 
@@ -352,6 +512,15 @@ namespace GameSystems.Settings
 
         private static void Validate(AppSettings settings)
         {
+            settings.BindingProfiles ??= new List<string>();
+            settings.BindingProfiles.RemoveAll(string.IsNullOrWhiteSpace);
+            settings.EditingBindingProfile ??= "";
+            settings.GameRebinds ??= new List<GameRebinds>();
+            foreach (var rebinds in settings.GameRebinds)
+            {
+                rebinds.Profiles ??= new List<ProfileRebinds>();
+            }
+
             settings.WindowMode = Mathf.Clamp(settings.WindowMode, 0, 2);
             settings.ResolutionWidth = Mathf.Max(1, settings.ResolutionWidth);
             settings.ResolutionHeight = Mathf.Max(1, settings.ResolutionHeight);
@@ -366,12 +535,51 @@ namespace GameSystems.Settings
             settings.FieldVolume = Mathf.Clamp01(settings.FieldVolume);
             settings.SelectedControllerRebinding = Mathf.Clamp(settings.SelectedControllerRebinding, 0, 1);
 
-            foreach (var entry in settings.GameRebinds)
+            settings.DriveTunings ??= new List<ProfileDriveTuning>();
+            if (settings.DriveTunings.Count == 0)
             {
-                entry.DriveActionKey1Percent = Mathf.Clamp(entry.DriveActionKey1Percent, MinDrivePercent, 1f);
-                entry.DriveActionKey2Percent = Mathf.Clamp(entry.DriveActionKey2Percent, MinDrivePercent, 1f);
-                entry.DriveActionKey3Percent = Mathf.Clamp(entry.DriveActionKey3Percent, MinDrivePercent, 1f);
-                entry.ActionKeyMode = Mathf.Clamp(entry.ActionKeyMode, 0, (int)MoSimCore.Enums.ActionKeyMode.Toggle);
+                MoveDriveTuningIntoProfiles(settings);
+            }
+
+            foreach (var saved in settings.DriveTunings)
+            {
+                saved.Keyboard ??= new DriveTuning();
+                saved.Controller ??= new DriveTuning();
+                saved.Keyboard.Clamp();
+                saved.Controller.Clamp();
+            }
+
+            settings.ThirdPersonDistance = Mathf.Clamp(settings.ThirdPersonDistance, -AppSettings.ThirdPersonReach, AppSettings.ThirdPersonReach);
+            settings.ThirdPersonHeight = Mathf.Clamp(settings.ThirdPersonHeight, -AppSettings.ThirdPersonReach, AppSettings.ThirdPersonReach);
+            settings.FirstPersonDistance = Mathf.Clamp(settings.FirstPersonDistance, 0f, AppSettings.FirstPersonReach);
+            settings.FirstPersonHeight = Mathf.Clamp(settings.FirstPersonHeight, 0f, AppSettings.FirstPersonReach);
+        }
+
+        /// <summary>
+        /// Drive tuning used to be one set per player in the match settings, with the slow modes kept per
+        /// game. It belongs to keybind profiles now, the keyboard and controllers apart; every profile starts
+        /// from what player 1 had, and the slow modes from the game last picked.
+        /// </summary>
+        private static void MoveDriveTuningIntoProfiles(AppSettings settings)
+        {
+            MatchManager.EnsureInstanceExists();
+            var player = MatchManager.Instance != null ? MatchManager.Instance.GetOrCreatePlayerSettings(0) : new PlayerSettings();
+            var game = settings.GameRebinds.Find(entry => entry.GameGuid == settings.SelectedGameGuid) ?? new GameRebinds();
+            var tuning = new DriveTuning
+            {
+                MoveSpeed = player.moveSpeed,
+                TurnSpeed = player.rotationSpeed,
+                MoveExponent = player.moveExponent,
+                BrakeTime = player.brakeTime,
+                SlowMode1 = game.DriveActionKey1Percent,
+                SlowMode2 = game.DriveActionKey2Percent,
+                SlowMode3 = game.DriveActionKey3Percent,
+                ActionKeyMode = game.ActionKeyMode,
+            };
+
+            foreach (var profile in new[] { BindingProfiles.Default }.Concat(settings.BindingProfiles))
+            {
+                settings.DriveTunings.Add(new ProfileDriveTuning { Profile = profile, Keyboard = tuning.Copy(), Controller = tuning.Copy() });
             }
         }
 
@@ -452,6 +660,20 @@ namespace GameSystems.Settings
         public const float DefaultFieldOfView = 75f;
 
         public float FieldOfView = DefaultFieldOfView;
+
+        /// <summary>
+        /// How far the cameras sit from where they were built to, in metres. The third person camera moves
+        /// further (positive) or closer and higher or lower, still looking at the robot; the first person
+        /// one only further back and higher, since closer or lower puts it inside the robot.
+        /// </summary>
+        public const float ThirdPersonReach = 1f;
+        public const float FirstPersonReach = 2f;
+
+        public float ThirdPersonDistance;
+        public float ThirdPersonHeight;
+        public float FirstPersonDistance;
+        public float FirstPersonHeight;
+
         public float MasterVolume = 1f;
         public float SwerveVolume = 1f;
         public float ScoringVolume = 1f;
@@ -463,8 +685,20 @@ namespace GameSystems.Settings
         public string Rebinds2 = "";
         public List<GameRebinds> GameRebinds = new();
 
+        /// <summary>Names of the keybind profiles the player made. The default profile isn't listed.</summary>
+        public List<string> BindingProfiles = new();
+
+        /// <summary>The profile the keybind settings show, blank for the default.</summary>
+        public string EditingBindingProfile = "";
+
+        /// <summary>How each profile drives, the default's included. Shared by every game.</summary>
+        public List<ProfileDriveTuning> DriveTunings = new();
+
         public string SelectedGameGuid = "";
         public bool ModdingEulaAccepted = false;
+
+        /// <summary>Keep faster-loading copies of compressed mods, at about twice their disk space (see ModCache).</summary>
+        public bool QuickLoadMods = true;
         public int SettingsVersion = 1;
 
         public GameRebinds GetOrCreateGameRebinds(string gameGuid)
@@ -483,6 +717,19 @@ namespace GameSystems.Settings
 
             return entry;
         }
+
+        public ProfileDriveTuning GetOrCreateDriveTuning(string profile)
+        {
+            profile ??= "";
+            var saved = DriveTunings.Find(candidate => candidate.Profile == profile);
+            if (saved == null)
+            {
+                saved = new ProfileDriveTuning { Profile = profile };
+                DriveTunings.Add(saved);
+            }
+
+            return saved;
+        }
     }
 
     [Serializable]
@@ -492,10 +739,29 @@ namespace GameSystems.Settings
         public string Keyboard = "";
         public string Controller = "";
 
+        /// <summary>Slow modes from before they moved into each profile's <see cref="DriveTuning"/>; read once, to move them.</summary>
         public float DriveActionKey1Percent = 0.3f;
         public float DriveActionKey2Percent = 0.65f;
         public float DriveActionKey3Percent = 1f;
         public int ActionKeyMode = (int)MoSimCore.Enums.ActionKeyMode.Hold;
+
+        /// <summary>This game's binds in each profile the player made. The default profile's are above.</summary>
+        public List<ProfileRebinds> Profiles = new();
+    }
+
+    [Serializable]
+    public class ProfileDriveTuning
+    {
+        public string Profile = "";
+        public DriveTuning Keyboard = new();
+        public DriveTuning Controller = new();
+    }
+
+    [Serializable]
+    public class ProfileRebinds
+    {
+        public string Name = "";
+        public string Overrides = "";
     }
 
     [Serializable]

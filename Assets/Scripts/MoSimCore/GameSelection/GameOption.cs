@@ -12,9 +12,7 @@ namespace MoSimCore.GameSelection
     {
         [field: SerializeField] public int GameYear { get; set; }
         [field: SerializeField] public GameType GameType { get; set; } = GameType.FRC;
-        [field: SerializeField] public SceneReference MainMenuScene { get; set; }
         [field: SerializeField] public SceneReference GameScene { get; set; }
-        [field: SerializeField] public Sprite GameBackground { get; set; }
 
         public override string ToString()
         {

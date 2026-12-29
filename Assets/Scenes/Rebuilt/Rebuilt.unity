@@ -12223,7 +12223,7 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: 
   VelocityDirectionDebug: 0
-  fuelCompressionDepth: 0.035
+  fuelCompressionDepth: 0.075
   fuelCompressionStartDot: 0.35
   fuelCompressionFrictionMultiplier: 2
   fuelCompressedEdgeGlide: 1

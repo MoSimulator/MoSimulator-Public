@@ -95,7 +95,6 @@ namespace Games.Rebuilt.GamePieceSystem
 
             var     rb             = gamePiece.rigidbody;
             Vector3 currentPos     = _cachedTransform.position;
-            Vector3 currentLocalPos = _cachedTransform.localPosition;
 
             // ---- Boundary check ----------------------------------------
             if (currentPos.z is < -4.1f or > 4.1f ||
@@ -122,6 +121,7 @@ namespace Games.Rebuilt.GamePieceSystem
                 mgr.ReturnCounters[slot] -= deltaTime;
                 if (mgr.ReturnCounters[slot] > 0f) return;
 
+                Vector3 currentLocalPos = _cachedTransform.localPosition;
                 rb.MovePosition(mgr.ReturnPoints[slot]);
                 Vector3 returnForce = Vector3.zero;
                 if (currentLocalPos.z < -4.1f) returnForce.z = -80f;
@@ -154,7 +154,7 @@ namespace Games.Rebuilt.GamePieceSystem
                 mgr.HasOwner[slot]      = true;
                 mgr.WatchingFor404[slot] = !bot.InAllianceZone();
             }
-            else if (rb.velocity.magnitude < 0.025f || currentPos.y < 0.04f)
+            else if (mgr.WatchingFor404[slot] && (currentPos.y < 0.04f || rb.velocity.magnitude < 0.025f))
             {
                 mgr.WatchingFor404[slot] = false;
             }

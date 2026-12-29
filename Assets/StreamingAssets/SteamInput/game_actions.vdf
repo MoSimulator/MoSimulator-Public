@@ -1,0 +1,126 @@
+// Steam Input action manifest, loaded by Steam.SteamInputBridge. The game reads one action set
+// shaped like a gamepad and mirrors it onto an Input System Gamepad, so in-game binds and
+// rebinding stay the same for every controller. Each default layout maps every input to the
+// same-positioned gamepad action; players can still remap in Steam.
+"Action Manifest"
+{
+	"configurations"
+	{
+		"controller_xbox360"
+		{
+			"0"
+			{
+				"path"		"controller_xbox360.vdf"
+			}
+		}
+		"controller_xboxone"
+		{
+			"0"
+			{
+				"path"		"controller_xboxone.vdf"
+			}
+		}
+		"controller_ps4"
+		{
+			"0"
+			{
+				"path"		"controller_ps4.vdf"
+			}
+		}
+		"controller_ps5"
+		{
+			"0"
+			{
+				"path"		"controller_ps5.vdf"
+			}
+		}
+		"controller_switch_pro"
+		{
+			"0"
+			{
+				"path"		"controller_switch_pro.vdf"
+			}
+		}
+		"controller_neptune"
+		{
+			"0"
+			{
+				"path"		"controller_neptune.vdf"
+			}
+		}
+		"controller_generic"
+		{
+			"0"
+			{
+				"path"		"controller_generic.vdf"
+			}
+		}
+	}
+	"actions"
+	{
+		"gamepad"
+		{
+			"title"		"#Set_Gamepad"
+			"StickPadGyro"
+			{
+				"left_stick"
+				{
+					"title"		"#Action_LeftStick"
+					"input_mode"		"joystick_move"
+				}
+				"right_stick"
+				{
+					"title"		"#Action_RightStick"
+					"input_mode"		"joystick_move"
+				}
+			}
+			"AnalogTrigger"
+			{
+				"left_trigger"		"#Action_LeftTrigger"
+				"right_trigger"		"#Action_RightTrigger"
+			}
+			"Button"
+			{
+				"button_south"		"#Action_ButtonSouth"
+				"button_east"		"#Action_ButtonEast"
+				"button_west"		"#Action_ButtonWest"
+				"button_north"		"#Action_ButtonNorth"
+				"left_shoulder"		"#Action_LeftShoulder"
+				"right_shoulder"		"#Action_RightShoulder"
+				"left_stick_press"		"#Action_LeftStickPress"
+				"right_stick_press"		"#Action_RightStickPress"
+				"start"		"#Action_Start"
+				"select"		"#Action_Select"
+				"dpad_up"		"#Action_DpadUp"
+				"dpad_down"		"#Action_DpadDown"
+				"dpad_left"		"#Action_DpadLeft"
+				"dpad_right"		"#Action_DpadRight"
+			}
+		}
+	}
+	"localization"
+	{
+		"english"
+		{
+			"Set_Gamepad"		"Gamepad"
+			"Action_LeftStick"		"Left Stick"
+			"Action_RightStick"		"Right Stick"
+			"Action_LeftTrigger"		"Left Trigger"
+			"Action_RightTrigger"		"Right Trigger"
+			"Action_ButtonSouth"		"Button South (A / Cross)"
+			"Action_ButtonEast"		"Button East (B / Circle)"
+			"Action_ButtonWest"		"Button West (X / Square)"
+			"Action_ButtonNorth"		"Button North (Y / Triangle)"
+			"Action_LeftShoulder"		"Left Shoulder"
+			"Action_RightShoulder"		"Right Shoulder"
+			"Action_LeftStickPress"		"Left Stick Press"
+			"Action_RightStickPress"		"Right Stick Press"
+			"Action_Start"		"Start"
+			"Action_Select"		"Select"
+			"Action_DpadUp"		"D-Pad Up"
+			"Action_DpadDown"		"D-Pad Down"
+			"Action_DpadLeft"		"D-Pad Left"
+			"Action_DpadRight"		"D-Pad Right"
+		}
+	}
+}

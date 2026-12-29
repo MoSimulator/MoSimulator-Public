@@ -295,8 +295,6 @@ namespace GameSystems.Management
                        )
                     {
                         Debug.LogError("[SpawnSelect] No robot selected or robot prefab is null.");
-                        SceneManager.Instance.LoadScene(SelectedGameManager.Instance.SelectedGame.MainMenuScene.Name,
-                            "CrossFade");
                         yield break;
                     }
 
@@ -331,8 +329,6 @@ namespace GameSystems.Management
                     if (!p1Robot || !p1Robot.RobotPrefab || !p2Robot || !p2Robot.RobotPrefab)
                     {
                         Debug.LogError("[SpawnSelect] One or both robots are not selected or their prefabs are null.");
-                        SceneManager.Instance.LoadScene(SelectedGameManager.Instance.SelectedGame.MainMenuScene.Name,
-                            "CrossFade");
                         yield break;
                     }
 
@@ -486,7 +482,7 @@ namespace GameSystems.Management
 
             var expandedP1 = p1Bounds;
             expandedP1.Expand(0.3f);
-            var initiallyOverlapping = expandedP1.Intersects(p2Bounds) || Physics.CheckBox(
+            var initiallyOverlapping = expandedP1.Intersects(p2Bounds) || PhysicsOverlap.AnyBox(
                 p2Bounds.center, p2Bounds.extents, Quaternion.identity, LayerMask.GetMask("Field"),
                 QueryTriggerInteraction.Collide);
 
@@ -531,7 +527,7 @@ namespace GameSystems.Management
                     testFootprint.center = resolvedCenter;
 
                     var onLine = testFootprint.Intersects(lineBounds);
-                    var blockedByField = Physics.CheckBox(resolvedCenter, p2Bounds.extents, Quaternion.identity,
+                    var blockedByField = PhysicsOverlap.AnyBox(resolvedCenter, p2Bounds.extents, Quaternion.identity,
                         LayerMask.GetMask("Field"), QueryTriggerInteraction.Collide);
 
                     if (!onLine || blockedByField)
@@ -595,7 +591,7 @@ namespace GameSystems.Management
                     return false;
                 }
 
-                if (Physics.CheckBox(center, p2Bounds.extents, Quaternion.identity, fieldLayerMask,
+                if (PhysicsOverlap.AnyBox(center, p2Bounds.extents, Quaternion.identity, fieldLayerMask,
                         QueryTriggerInteraction.Collide))
                 {
                     return false;
@@ -686,7 +682,7 @@ namespace GameSystems.Management
         /// </summary>
         private static bool HitsWall(Vector3 center, Vector3 halfExtents, int fieldLayerMask)
         {
-            var hits = Physics.OverlapBox(center, halfExtents, Quaternion.identity, fieldLayerMask,
+            var hits = PhysicsOverlap.Box(center, halfExtents, Quaternion.identity, fieldLayerMask,
                 QueryTriggerInteraction.Collide);
             foreach (var hit in hits)
             {
@@ -719,7 +715,7 @@ namespace GameSystems.Management
             bool Ok(float x)
             {
                 var testCenter = new Vector3(x, center.y, center.z);
-                if (Physics.CheckBox(testCenter, p2Bounds.extents, Quaternion.identity, fieldLayerMask,
+                if (PhysicsOverlap.AnyBox(testCenter, p2Bounds.extents, Quaternion.identity, fieldLayerMask,
                         QueryTriggerInteraction.Collide))
                 {
                     return false;
@@ -842,9 +838,8 @@ namespace GameSystems.Management
         /// </summary>
         private void ApplyCameraPreferences()
         {
-            var fieldOfView = SettingsService.Instance != null
-                ? SettingsService.Instance.AppSettings.FieldOfView
-                : AppSettings.DefaultFieldOfView;
+            var settings = SettingsService.Instance != null ? SettingsService.Instance.AppSettings : new AppSettings();
+            var fieldOfView = settings.FieldOfView;
 
             foreach (var rig in new BaseVCamScript[]
                      {
@@ -858,22 +853,40 @@ namespace GameSystems.Management
                 }
             }
 
+            foreach (var rig in new[] { blueThirdPersonCam, redThirdPersonCam })
+            {
+                if (rig != null)
+                {
+                    rig.SetOffset(settings.ThirdPersonDistance, settings.ThirdPersonHeight);
+                }
+            }
+
+            foreach (var rig in new[] { blueFirstPersonCam, redFirstPersonCam })
+            {
+                if (rig != null)
+                {
+                    rig.SetOffset(settings.FirstPersonDistance, settings.FirstPersonHeight);
+                }
+            }
+
             // One driver, one height: the settings page has a single slider for it, so every station the
             // match might look through gets the same one rather than half of them keeping the old height.
             var driverHeight = MatchManager.Instance != null
                 ? MatchManager.Instance.GetOrCreatePlayerSettings(0).driverHeightInches
                 : PlayerSettings.DefaultDriverHeightInches;
 
-            foreach (var station in new[]
+            // Each station starts its driver where they last stood in this game. The main stations of the
+            // two alliances share a spot, measured from each station so it mirrors; the second ones share another.
+            foreach (var (station, slot) in new[]
                      {
-                         blueDriverStationCam, multiplayerBlueDriverStationCam,
-                         redDriverStationCam, multiplayerRedDriverStationCam,
+                         (blueDriverStationCam, 0), (multiplayerBlueDriverStationCam, 1),
+                         (redDriverStationCam, 0), (multiplayerRedDriverStationCam, 1),
                      })
             {
                 if (station != null)
                 {
                     station.SetDriverHeight(driverHeight);
-                    station.StandAtTheWindow();
+                    station.PlaceDriver($"{gameYear}/{slot}");
                 }
             }
 
@@ -926,8 +939,7 @@ namespace GameSystems.Management
             {
                 Debug.LogWarning("[SpawnSelect] Robot selected from wrong game.");
                 BaseGameManager.Instance.wasCheated = true;
-                SceneManager.Instance.LoadScene(SelectedGameManager.Instance.SelectedGame.MainMenuScene.Name,
-                    "CrossFade");
+                return;
             }
 
             var robotPrefab = robot.GetRobotPrefabForVariant(variantIndex);
@@ -969,14 +981,11 @@ namespace GameSystems.Management
 
                 if (playerSettings != null)
                 {
-                    robotBase.MoveSpeedMultiplier = playerSettings.moveSpeed;
-                    robotBase.MoveSpeedExponent = playerSettings.moveExponent;
-                    robotBase.BrakeTime = playerSettings.brakeTime;
-                    robotBase.RotationSpeedMultiplier = playerSettings.rotationSpeed;
                     robotBase.ControllerRumbleStrength = playerSettings.controllerRumble;
                     robotBase.ControllerRumbleEnabled = !Mathf.Approximately(playerSettings.controllerRumble, 0f);
                     robotBase.PerspectiveAutoAlign = playerSettings.perspectiveAutoAlign;
                     robotBase.SetCoopDevice(playerSettings.device);
+                    robotBase.SetBindingProfile(playerSettings.bindingProfile);
                 }
 
                 robotBase.IsFieldCentric = cameraMode != CameraMode.FirstPerson;
@@ -1029,14 +1038,11 @@ namespace GameSystems.Management
 
                 if (playerSettings != null)
                 {
-                    robotBase.MoveSpeedMultiplier = playerSettings.moveSpeed;
-                    robotBase.MoveSpeedExponent = playerSettings.moveExponent;
-                    robotBase.BrakeTime = playerSettings.brakeTime;
-                    robotBase.RotationSpeedMultiplier = playerSettings.rotationSpeed;
                     robotBase.ControllerRumbleStrength = playerSettings.controllerRumble;
                     robotBase.ControllerRumbleEnabled = !Mathf.Approximately(playerSettings.controllerRumble, 0f);
                     robotBase.PerspectiveAutoAlign = playerSettings.perspectiveAutoAlign;
                     robotBase.SetCoopDevice(playerSettings.device);
+                    robotBase.SetBindingProfile(playerSettings.bindingProfile);
                 }
 
                 robotBase.IsFieldCentric = cameraMode != CameraMode.FirstPerson;

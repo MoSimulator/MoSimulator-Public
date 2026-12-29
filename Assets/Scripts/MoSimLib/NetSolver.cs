@@ -6,6 +6,7 @@ using Unity.Jobs;
 using Unity.Mathematics;
 using UnityEditor;
 using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace MoSimLib
 {
@@ -26,14 +27,15 @@ namespace MoSimLib
         {
             public float3 Position;
             public float Radius;
-            public int InstanceID;
+            public bool HasReactionBody;
         }
 
         private struct RigidbodyImpulseData
         {
-            public int InstanceID;
-            public Vector3 Force;
-            public Vector3 Point;
+            public float3 Linear;
+            public float3 Moment;
+            public float3 FirstPoint;
+            public int Count;
         }
 
         [Header("Advancded Net Pinning")]
@@ -108,21 +110,23 @@ namespace MoSimLib
         private NativeArray<float> _restLen;
         private NativeArray<float> _compliance;
 
-        // Structural edges, plus a CSR incidence table mapping each particle to
-        // the edges that touch it. Collision is resolved per particle by
-        // gathering over its own incident edges, so it never writes to a
-        // neighbour's slot.
+        // Structural edges, tested once each against nearby spheres. Collision
+        // runs inside the single-threaded solve job, so scattering corrections
+        // into both endpoints is race-free.
         private NativeArray<int2> _structuralEdges;
-        private NativeArray<int> _edgeStart;
-        private NativeArray<int> _edgeIndices;
 
         private NativeList<SphereColliderData> _activeColliders;
-        private NativeQueue<RigidbodyImpulseData> _impulseQueue;
-        private readonly Dictionary<int, Rigidbody> _rigidbodyCache = new Dictionary<int, Rigidbody>();
+        private NativeList<RigidbodyImpulseData> _colliderImpulses;
+        private readonly List<Rigidbody> _colliderBodies = new(256);
 
         private Mesh _mesh;
+        // Editor-time/initial shape only. At runtime the rendered vertices go
+        // straight from _meshVertsNative to the mesh and _pos is the live state.
         private Vector3[] _meshVerts;
-        private NativeArray<Vector3> _meshVertsNative;
+        private NativeArray<float3> _meshVertsNative;
+        private NativeArray<float3> _meshNormalsNative;
+        // [0] = min, [1] = max of the smoothed vertices, written by the mesh job.
+        private NativeArray<float3> _meshBoundsNative;
         private readonly Collider[] _colliderOverlapBuffer = new Collider[256];
         private readonly Dictionary<int, Transform> _gizmosPinMap = new Dictionary<int, Transform>();
         private int _particleCount;
@@ -130,7 +134,6 @@ namespace MoSimLib
         private Rigidbody _selfRb;
         private float3 _lastParentPos;
         private quaternion _lastParentRot;
-        private bool _normalsNeedUpdate;
 
         #region Jobs
 
@@ -150,12 +153,10 @@ namespace MoSimLib
         /// wrong, and results that are bit-for-bit reproducible run to run,
         /// which the racy version was not.
         /// </summary>
-        // Default float mode on purpose. FloatMode.Fast would let Burst
-        // reassociate and contract these expressions for a further gain, but
-        // this change already alters convergence order; stacking a numerics
-        // change on top would make any behavioural regression impossible to
-        // attribute. Worth trying as a separate step once this is validated.
-        [BurstCompile]
+        // FloatMode.Fast lets Burst reassociate and fuse multiply-adds. Results
+        // stay deterministic for a given build/CPU, just not bit-identical to
+        // the strict-IEEE ordering, which nothing here depends on.
+        [BurstCompile(FloatMode = FloatMode.Fast)]
         private struct XpbdSolveJob : IJob
         {
             public NativeArray<float3> Pos, PrevPos, Vel;
@@ -168,9 +169,8 @@ namespace MoSimLib
             public NativeArray<float> Lambda;
 
             [ReadOnly] public NativeArray<int2> Edges;
-            [ReadOnly] public NativeArray<int> EdgeStart, EdgeIndices;
             [ReadOnly] public NativeArray<SphereColliderData> Colliders;
-            public NativeQueue<RigidbodyImpulseData> ImpulseQueue;
+            public NativeArray<RigidbodyImpulseData> ColliderImpulses;
 
             [ReadOnly] public NativeArray<int> AnchorIndices;
             [ReadOnly] public NativeArray<float3> AnchorPositions;
@@ -187,6 +187,7 @@ namespace MoSimLib
             public void Execute()
             {
                 if (ApplyFrameTransform) TransformFrame();
+                for (int i = 0; i < ColliderImpulses.Length; i++) ColliderImpulses[i] = default;
 
                 // Lambda is reset once per frame rather than once per substep,
                 // matching the previous behaviour so this change stays a
@@ -196,13 +197,17 @@ namespace MoSimLib
                 var dtSq = DT * DT;
                 var invDt = 1f / DT;
 
+                var correction = Colliders.Length > 0
+                    ? new NativeArray<float3>(Pos.Length, Allocator.Temp)
+                    : default;
+
                 for (var s = 0; s < SubSteps; s++)
                 {
                     UpdatePinned();
                     ApplyExplicitAnchors();
                     Integrate();
 
-                    if (s % CollisionInterval == 0) SolveCollisions();
+                    if (s % CollisionInterval == 0) SolveCollisions(correction);
 
                     ProjectConstraints(dtSq);
                     ApplyExplicitAnchors();
@@ -294,89 +299,103 @@ namespace MoSimLib
             }
 
             /// <summary>
-            /// Per-particle gather over incident structural edges. The old
-            /// version iterated edges and scattered corrections into both
-            /// endpoints, which races because adjacent edges share particles.
-            /// Here every iteration writes only to slot <c>i</c>.
+            /// Edge-vs-sphere collision, each structural edge tested exactly
+            /// once. The previous per-particle gather visited every edge from
+            /// both endpoints, doing each sphere test twice. This job is
+            /// single-threaded, so scattering into both endpoints is safe.
+            /// Position corrections are accumulated and applied together
+            /// (Jacobi), so the result does not depend on edge order.
             /// </summary>
-            private void SolveCollisions()
+            private void SolveCollisions(NativeArray<float3> correction)
             {
                 if (Colliders.Length == 0) return;
 
+                for (var i = 0; i < correction.Length; i++) correction[i] = float3.zero;
+
+                for (var e = 0; e < Edges.Length; e++)
+                {
+                    var edge = Edges[e];
+                    var a = edge.x;
+                    var b = edge.y;
+                    var invMassA = InvMass[a];
+                    var invMassB = InvMass[b];
+                    if (invMassA == 0f && invMassB == 0f) continue;
+
+                    var pA = Pos[a];
+                    var pB = Pos[b];
+                    var ab = pB - pA;
+                    var abLenSq = math.max(1e-8f, math.dot(ab, ab));
+                    var edgeMin = math.min(pA, pB);
+                    var edgeMax = math.max(pA, pB);
+
+                    for (var c = 0; c < Colliders.Length; c++)
+                    {
+                        var col = Colliders[c];
+                        var minDist = ParticleRadius + col.Radius;
+                        // The overlap query covers the whole net. Reject spheres that cannot
+                        // reach this edge before projecting onto the segment.
+                        if (math.any((col.Position < edgeMin - minDist) | (col.Position > edgeMax + minDist)))
+                            continue;
+
+                        var t = math.saturate(math.dot(col.Position - pA, ab) / abLenSq);
+                        var closestPoint = pA + t * ab;
+
+                        var delta = closestPoint - col.Position;
+                        var distanceSquared = math.lengthsq(delta);
+                        if (distanceSquared >= minDist * minDist) continue;
+                        var dist = math.sqrt(distanceSquared);
+
+                        var normal = dist > 1e-5f ? delta / dist : new float3(0, 1, 0);
+                        var penetration = minDist - dist;
+
+                        var wA = invMassA * (1f - t);
+                        var wB = invMassB * t;
+                        var wSum = wA + wB;
+                        if (wSum < 1e-8f) continue;
+
+                        var push = normal * (penetration / wSum);
+                        if (invMassA > 0f)
+                        {
+                            correction[a] += push * wA;
+                            Vel[a] = KillNormalVelocity(Vel[a], normal);
+                        }
+                        if (invMassB > 0f)
+                        {
+                            correction[b] += push * wB;
+                            Vel[b] = KillNormalVelocity(Vel[b], normal);
+                        }
+
+                        if (!col.HasReactionBody) continue;
+
+                        // Scaled by CollisionInterval because this pass now
+                        // stands in for that many substeps. Without it,
+                        // raising the interval would quietly reduce the
+                        // force the net imparts to game pieces, turning a
+                        // performance knob into a physics knob.
+                        var averageMass = 1f / math.max(1e-4f, (invMassA + invMassB) * 0.5f);
+                        var impulseMag = math.min(penetration * averageMass / DT, averageMass * 25f)
+                                         * CollisionInterval;
+                        // Accumulate the moment about the sphere's sampled center. The main
+                        // thread can apply it about that point even if the body has since moved.
+                        var force = -normal * impulseMag;
+                        var impulse = ColliderImpulses[c];
+                        if (impulse.Count == 0) impulse.FirstPoint = closestPoint;
+                        impulse.Linear += force;
+                        impulse.Moment += math.cross(closestPoint - col.Position, force);
+                        impulse.Count++;
+                        ColliderImpulses[c] = impulse;
+                    }
+                }
+
                 for (var i = 0; i < Pos.Length; i++)
                 {
-                    var isDynamic = InvMass[i] > 0f;
-                    var correction = float3.zero;
-                    var vel = Vel[i];
-                    var velTouched = false;
-
-                    for (var e = EdgeStart[i]; e < EdgeStart[i + 1]; e++)
-                    {
-                        var edge = Edges[EdgeIndices[e]];
-                        var a = edge.x;
-                        var b = edge.y;
-
-                        var pA = Pos[a];
-                        var pB = Pos[b];
-                        var ab = pB - pA;
-                        var abLenSq = math.max(1e-8f, math.dot(ab, ab));
-
-                        for (var c = 0; c < Colliders.Length; c++)
-                        {
-                            var col = Colliders[c];
-
-                            var t = math.saturate(math.dot(col.Position - pA, ab) / abLenSq);
-                            var closestPoint = pA + t * ab;
-
-                            var delta = closestPoint - col.Position;
-                            var dist = math.length(delta);
-                            var minDist = ParticleRadius + col.Radius;
-                            if (dist >= minDist) continue;
-
-                            var normal = dist > 1e-5f ? delta / dist : new float3(0, 1, 0);
-                            var penetration = minDist - dist;
-
-                            var wA = InvMass[a] * (1f - t);
-                            var wB = InvMass[b] * t;
-                            var wSum = wA + wB;
-                            if (wSum < 1e-8f) continue;
-
-                            if (isDynamic)
-                            {
-                                var myWeight = i == a ? wA : wB;
-                                correction += normal * penetration * (myWeight / wSum);
-
-                                var vN = math.dot(vel, normal) * normal;
-                                vel = (vel - vN) * 0.5f;
-                                velTouched = true;
-                            }
-
-                            // Each edge is visited from both endpoints, so the
-                            // lower-indexed one owns the rigidbody reaction to
-                            // keep it from being counted twice.
-                            if (col.InstanceID == 0 || i != a) continue;
-
-                            // Scaled by CollisionInterval because this pass now
-                            // stands in for that many substeps. Without it,
-                            // raising the interval would quietly reduce the
-                            // force the net imparts to game pieces, turning a
-                            // performance knob into a physics knob.
-                            var averageMass = 1f / math.max(1e-4f, (InvMass[a] + InvMass[b]) * 0.5f);
-                            var impulseMag = math.min(penetration * averageMass / DT, averageMass * 25f)
-                                             * CollisionInterval;
-                            ImpulseQueue.Enqueue(new RigidbodyImpulseData
-                            {
-                                InstanceID = col.InstanceID,
-                                Force = -normal * impulseMag,
-                                Point = closestPoint
-                            });
-                        }
-                    }
-
-                    if (!isDynamic) continue;
-                    Pos[i] += correction;
-                    if (velTouched) Vel[i] = vel;
+                    if (InvMass[i] > 0f) Pos[i] += correction[i];
                 }
+            }
+
+            private static float3 KillNormalVelocity(float3 vel, float3 normal)
+            {
+                return (vel - math.dot(vel, normal) * normal) * 0.5f;
             }
 
             private void UpdateVelocities(float invDt)
@@ -389,49 +408,71 @@ namespace MoSimLib
             }
         }
 
-        [BurstCompile]
-        private struct SmoothCopyToMeshJob : IJobParallelFor
+        /// <summary>
+        /// Produces everything the mesh needs from the solved particles:
+        /// smoothed vertices, grid normals, and bounds. This replaces a
+        /// main-thread managed copy, Mesh.vertices marshal, RecalculateNormals
+        /// and RecalculateBounds every frame. A single IJob because at these
+        /// resolutions (64-225 vertices) a parallel-for's scheduling overhead
+        /// outweighs the work.
+        /// </summary>
+        [BurstCompile(FloatMode = FloatMode.Fast)]
+        private struct BuildMeshDataJob : IJob
         {
             [ReadOnly] public NativeArray<float3> Pos;
-            public NativeArray<Vector3> Verts;
-            public int ResX;
-            public int ResY;
+            public NativeArray<float3> Verts, Normals, Bounds;
+            public int ResX, ResY;
             public float Intensity;
 
-            public void Execute(int i)
+            public void Execute()
             {
-                // Guard clause against zero or negative dimensions
-                if (ResX <= 1 || ResY <= 1)
+                var min = new float3(float.MaxValue);
+                var max = new float3(float.MinValue);
+
+                for (var y = 0; y < ResY; y++)
+                for (var x = 0; x < ResX; x++)
                 {
-                    if (i < Pos.Length && i < Verts.Length)
+                    var i = y * ResX + x;
+                    var current = Pos[i];
+                    float3 v;
+
+                    // Retain absolute anchor positions at raw edges.
+                    if (x == 0 || x == ResX - 1 || y == 0 || y == ResY - 1)
                     {
-                        Verts[i] = Pos[i];
+                        v = current;
                     }
-                    return;
+                    else
+                    {
+                        var blurred = (Pos[i - 1] + Pos[i + 1] + Pos[i - ResX] + Pos[i + ResX]) * 0.25f;
+                        v = math.lerp(current, blurred, Intensity);
+                    }
+
+                    Verts[i] = v;
+                    min = math.min(min, v);
+                    max = math.max(max, v);
                 }
 
-                int x = i % ResX;
-                int y = i / ResX;
+                Bounds[0] = min;
+                Bounds[1] = max;
 
-                // Retain absolute anchor positions at raw edges
-                if (x == 0 || x == ResX - 1 || y == 0 || y == ResY - 1)
+                // Central differences (one-sided at the border) over the
+                // smoothed grid. Triangles wind (bl, tl, tr), so the face
+                // normal is cross(+y, +x); matching that keeps lighting on the
+                // same side RecalculateNormals put it.
+                for (var y = 0; y < ResY; y++)
+                for (var x = 0; x < ResX; x++)
                 {
-                    Verts[i] = Pos[i];
-                    return;
+                    var x0 = math.max(x - 1, 0);
+                    var x1 = math.min(x + 1, ResX - 1);
+                    var y0 = math.max(y - 1, 0);
+                    var y1 = math.min(y + 1, ResY - 1);
+
+                    var du = Verts[y * ResX + x1] - Verts[y * ResX + x0];
+                    var dv = Verts[y1 * ResX + x] - Verts[y0 * ResX + x];
+                    var n = math.cross(dv, du);
+                    var lenSq = math.lengthsq(n);
+                    Normals[y * ResX + x] = lenSq > 1e-20f ? n * math.rsqrt(lenSq) : new float3(0f, 1f, 0f);
                 }
-
-                // Sample immediate 4-connected neighbors
-                float3 current = Pos[i];
-                float3 left    = Pos[i - 1];
-                float3 right   = Pos[i + 1];
-                float3 bottom  = Pos[i - ResX];
-                float3 top     = Pos[i + ResX];
-
-                // Laplacian neighborhood calculation
-                float3 blurred = (left + right + bottom + top) * 0.25f;
-            
-                // Blend based on intensity slider
-                Verts[i] = math.lerp(current, blurred, Intensity);
             }
         }
 
@@ -460,7 +501,7 @@ namespace MoSimLib
 
             BuildNet();
             _selfRb = GetComponentInParent<Rigidbody>();
-            _impulseQueue = new NativeQueue<RigidbodyImpulseData>(Allocator.Persistent);
+            _colliderImpulses = new NativeList<RigidbodyImpulseData>(Allocator.Persistent);
             _activeColliders = new NativeList<SphereColliderData>(Allocator.Persistent);
             _hasPendingMeshCopy = false;
         }
@@ -483,6 +524,7 @@ namespace MoSimLib
             quaternion currentParentRot = parentXform.rotation;
 
             GatherColliders();
+            _colliderImpulses.ResizeUninitialized(_activeColliders.Length);
             SyncAnchorPositions();
 
             float dt = Time.fixedDeltaTime / subSteps;
@@ -507,8 +549,8 @@ namespace MoSimLib
                 Constraints = _constraints, RestLen = _restLen,
                 Compliance = _compliance, Lambda = _lambda,
 
-                Edges = _structuralEdges, EdgeStart = _edgeStart, EdgeIndices = _edgeIndices,
-                Colliders = _activeColliders.AsArray(), ImpulseQueue = _impulseQueue,
+                Edges = _structuralEdges,
+                Colliders = _activeColliders.AsArray(), ColliderImpulses = _colliderImpulses.AsArray(),
 
                 AnchorIndices = _anchorIndices, AnchorPositions = _anchorPositions,
 
@@ -522,11 +564,11 @@ namespace MoSimLib
                 C00 = c00, C10 = c10, C01 = c01, C11 = c11,
             }.Schedule();
 
-            _lastJobHandle = new SmoothCopyToMeshJob
+            _lastJobHandle = new BuildMeshDataJob
             {
-                Pos = _pos, Verts = _meshVertsNative,
+                Pos = _pos, Verts = _meshVertsNative, Normals = _meshNormalsNative, Bounds = _meshBoundsNative,
                 ResX = resolutionX, ResY = resolutionY, Intensity = visualSmoothingIntensity
-            }.Schedule(_particleCount, 64, _lastJobHandle);
+            }.Schedule(_lastJobHandle);
 
             _hasPendingMeshCopy = true;
         }
@@ -534,18 +576,7 @@ namespace MoSimLib
 
         private void Update()
         {
-            if (Application.isPlaying)
-            {
-                if (_normalsNeedUpdate)
-                {
-                    _mesh.RecalculateNormals();
-                    _normalsNeedUpdate = false;
-                }
-            }
-            else
-            {
-                ForceRenderUpdate();
-            }
+            if (!Application.isPlaying) ForceRenderUpdate();
         }
 
         #endregion
@@ -579,8 +610,9 @@ namespace MoSimLib
             _lastJobHandle = default;
             _hasPendingMeshCopy = false;
 
-            if (_impulseQueue.IsCreated) _impulseQueue.Dispose();
+            if (_colliderImpulses.IsCreated) _colliderImpulses.Dispose();
             if (_activeColliders.IsCreated) _activeColliders.Dispose();
+            _colliderBodies.Clear();
             if (_anchorIndices.IsCreated) _anchorIndices.Dispose();
             if (_anchorPositions.IsCreated) _anchorPositions.Dispose();
 
@@ -598,6 +630,8 @@ namespace MoSimLib
             if (_restPos.IsCreated) _restPos.Dispose();
             if (_pinOffsets.IsCreated) _pinOffsets.Dispose();
             if (_meshVertsNative.IsCreated) _meshVertsNative.Dispose();
+            if (_meshNormalsNative.IsCreated) _meshNormalsNative.Dispose();
+            if (_meshBoundsNative.IsCreated) _meshBoundsNative.Dispose();
         }
 
         /// <summary>
@@ -612,8 +646,6 @@ namespace MoSimLib
             if (_compliance.IsCreated) _compliance.Dispose();
             if (_lambda.IsCreated) _lambda.Dispose();
             if (_structuralEdges.IsCreated) _structuralEdges.Dispose();
-            if (_edgeStart.IsCreated) _edgeStart.Dispose();
-            if (_edgeIndices.IsCreated) _edgeIndices.Dispose();
         }
 
         public void GetCornerPositions(out float3 c00, out float3 c10, out float3 c01, out float3 c11)
@@ -855,7 +887,9 @@ namespace MoSimLib
             _invMass = new NativeArray<float>(_particleCount, Allocator.Persistent);
             _restPos = new NativeArray<float3>(_particleCount, Allocator.Persistent);
             _pinOffsets = new NativeArray<float3>(_particleCount, Allocator.Persistent);
-            _meshVertsNative = new NativeArray<Vector3>(_particleCount, Allocator.Persistent);
+            _meshVertsNative = new NativeArray<float3>(_particleCount, Allocator.Persistent);
+            _meshNormalsNative = new NativeArray<float3>(_particleCount, Allocator.Persistent);
+            _meshBoundsNative = new NativeArray<float3>(2, Allocator.Persistent);
 
             var invM = 1f / Mathf.Max(particleMass, 1e-6f);
             GetCornerPositions(out var c00, out var c10, out var c01, out var c11);
@@ -969,45 +1003,6 @@ namespace MoSimLib
             _restLen = new NativeArray<float>(restLen.ToArray(), Allocator.Persistent);
             _lambda = new NativeArray<float>(_totalConstraints, Allocator.Persistent);
             _structuralEdges = new NativeArray<int2>(edgeList.ToArray(), Allocator.Persistent);
-
-            BuildEdgeIncidence(edgeList);
-        }
-
-        /// <summary>
-        /// CSR adjacency: for particle i, the structural edges touching it are
-        /// _edgeIndices[_edgeStart[i] .. _edgeStart[i + 1]). This is what lets
-        /// collision be solved as a per-particle gather instead of a per-edge
-        /// scatter into shared slots.
-        /// </summary>
-        private void BuildEdgeIncidence(List<int2> edgeList)
-        {
-            _edgeStart = new NativeArray<int>(_particleCount + 1, Allocator.Persistent);
-            _edgeIndices = new NativeArray<int>(edgeList.Count * 2, Allocator.Persistent);
-
-            // Pass 1: degree per particle, written into the slot one past its
-            // own so the prefix sum below lands directly on the start offsets.
-            foreach (var e in edgeList)
-            {
-                _edgeStart[e.x + 1]++;
-                _edgeStart[e.y + 1]++;
-            }
-
-            // Pass 2: exclusive prefix sum.
-            for (int i = 1; i <= _particleCount; i++)
-                _edgeStart[i] += _edgeStart[i - 1];
-
-            // Pass 3: scatter edge ids, advancing a moving cursor per particle.
-            var cursor = new NativeArray<int>(_particleCount, Allocator.Temp);
-            for (int i = 0; i < _particleCount; i++) cursor[i] = _edgeStart[i];
-
-            for (int e = 0; e < edgeList.Count; e++)
-            {
-                var edge = edgeList[e];
-                _edgeIndices[cursor[edge.x]++] = e;
-                _edgeIndices[cursor[edge.y]++] = e;
-            }
-
-            cursor.Dispose();
         }
 
         private Vector3[] BuildRestVertices()
@@ -1252,6 +1247,7 @@ namespace MoSimLib
                 _activeColliders = new NativeList<SphereColliderData>(Allocator.Persistent);
 
             _activeColliders.Clear();
+            _colliderBodies.Clear();
 
             // Query only colliders within the net's current world-space bounds plus a margin
             // for sphere radii. This replaces the scene-wide FindObjectsByType scan and keeps
@@ -1259,7 +1255,7 @@ namespace MoSimLib
             var bounds = _mesh.bounds; // local == world because NetParentFollower forces this GO to origin
             var margin = collisionRadius + 0.25f;
             var extents = bounds.extents + new Vector3(margin, margin, margin);
-            int count = Physics.OverlapBoxNonAlloc(bounds.center, extents, _colliderOverlapBuffer,
+            int count = PhysicsOverlap.Box(bounds.center, extents, _colliderOverlapBuffer,
                 Quaternion.identity, collisionLayers, QueryTriggerInteraction.Ignore);
 
             for (int i = 0; i < count; i++)
@@ -1267,33 +1263,50 @@ namespace MoSimLib
                 var c = _colliderOverlapBuffer[i] as SphereCollider;
                 if (c == null || !c.enabled) continue;
                 var rb = c.attachedRigidbody;
-                int id = 0;
-                if (rb != null && rb != _selfRb)
-                {
-                    id = rb.GetInstanceID();
-                    if (!_rigidbodyCache.ContainsKey(id)) _rigidbodyCache[id] = rb;
-                }
+                bool hasReactionBody = rb != null && rb != _selfRb;
+                _colliderBodies.Add(hasReactionBody ? rb : null);
+                var sphereTransform = c.transform;
+                var scale = sphereTransform.lossyScale;
                 _activeColliders.Add(new SphereColliderData
                 {
-                    Position = c.transform.position,
-                    Radius = c.radius * math.max(c.transform.lossyScale.x,
-                        math.max(c.transform.lossyScale.y, c.transform.lossyScale.z)),
-                    InstanceID = id
+                    Position = sphereTransform.position,
+                    Radius = c.radius * math.max(scale.x, math.max(scale.y, scale.z)),
+                    HasReactionBody = hasReactionBody
                 });
             }
         }
 
         private void ProcessDeferredImpulses()
         {
-            while (_impulseQueue.TryDequeue(out var impulse))
+            if (_colliderImpulses.Length == 0) return;
+            bool applyReaction = _selfRb != null && !_selfRb.isKinematic;
+            for (int i = 0; i < _colliderImpulses.Length; i++)
             {
-                if (_rigidbodyCache.TryGetValue(impulse.InstanceID, out var rb) && rb != null && !rb.isKinematic)
-                {
-                    rb.AddForceAtPosition(impulse.Force, impulse.Point, ForceMode.Impulse);
-                    if (_selfRb != null && !_selfRb.isKinematic && _selfRb != rb)
-                        _selfRb.AddForceAtPosition(-impulse.Force, impulse.Point, ForceMode.Impulse);
-                }
+                var impulse = _colliderImpulses[i];
+                if (impulse.Count == 0) continue;
+                var body = _colliderBodies[i];
+                if (!body || body.isKinematic) continue;
+
+                float3 center = _activeColliders[i].Position;
+                ApplyColliderImpulse(body, impulse, center, 1f);
+                if (applyReaction) ApplyColliderImpulse(_selfRb, impulse, center, -1f);
             }
+        }
+
+        private static void ApplyColliderImpulse(Rigidbody body, RigidbodyImpulseData impulse, float3 center, float sign)
+        {
+            if (impulse.Count == 1)
+            {
+                body.AddForceAtPosition(sign * impulse.Linear, impulse.FirstPoint, ForceMode.Impulse);
+                return;
+            }
+
+            // Applying a force at the reference point plus its moment is equivalent to
+            // applying all of the individual impulses, with far fewer PhysX calls.
+            body.AddForceAtPosition(sign * impulse.Linear, center, ForceMode.Impulse);
+            body.AddTorque(sign * impulse.Moment, ForceMode.Impulse);
+            if (math.all(impulse.Linear == 0f) && math.all(impulse.Moment == 0f))
+                body.WakeUp();
         }
 
         /// <summary>
@@ -1306,10 +1319,12 @@ namespace MoSimLib
         {
             if (!_hasPendingMeshCopy) return;
 
-            _meshVertsNative.CopyTo(_meshVerts);
-            _mesh.vertices = _meshVerts;
-            _normalsNeedUpdate = true;
-            _mesh.RecalculateBounds();
+            const MeshUpdateFlags flags = MeshUpdateFlags.DontRecalculateBounds | MeshUpdateFlags.DontValidateIndices;
+            _mesh.SetVertices(_meshVertsNative, 0, _particleCount, flags);
+            _mesh.SetNormals(_meshNormalsNative, 0, _particleCount, flags);
+
+            float3 min = _meshBoundsNative[0], max = _meshBoundsNative[1];
+            _mesh.bounds = new Bounds((min + max) * 0.5f, max - min);
         }
 
         public void ApplyImpulse(Vector3 worldPos, Vector3 impulse, float radius = 0.3f)

@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using GameSystems.Management;
+using GameSystems.Settings;
 using MoSimCore.GameSelection;
 using UnityEngine;
 using Microsoft.Win32;
@@ -14,6 +15,17 @@ namespace GameSystems.Modding
 {
     public class ModManager : MonoBehaviour
     {
+        /// <summary>At most this many mods stay loaded at once; base game packs are not counted.</summary>
+        public const int MaxLoadedMods = 10;
+
+        /// <summary>And at most this many robots across them.</summary>
+        public const int MaxLoadedRobots = 100;
+
+        /// <summary>With less memory than this free, loading a mod first unloads others that can go.</summary>
+        private const long MinFreeMemoryBytes = 1L << 30;
+
+        private readonly HashSet<string> _keptModpacks = new(StringComparer.OrdinalIgnoreCase);
+
         public static string ModsPath => Path.Combine(Application.persistentDataPath, "Mods");
         
         /// <summary>
@@ -58,8 +70,12 @@ namespace GameSystems.Modding
 
         public List<LoadedMod> LoadedMods { get; } = new();
 
+        /// <summary>Raised after a mod is removed from the loaded-mod registry.</summary>
+        public event Action<LoadedMod> ModUnloading;
+
         /// <summary>Folders with no manifest, reported together rather than one warning each.</summary>
         private readonly List<string> _skippedMods = new();
+        private int _unselectedMods;
 
         public bool ModsLoaded { get; private set; }
 
@@ -82,7 +98,9 @@ namespace GameSystems.Modding
         {
             LoadedMods.Clear();
             _skippedMods.Clear();
+            _unselectedMods = 0;
             ModsLoaded = false;
+            ModCache.Tidy();
 
             var selectedGuids = new HashSet<string>(selectedModpackGuids ?? Array.Empty<string>(),
                 StringComparer.OrdinalIgnoreCase);
@@ -146,12 +164,16 @@ namespace GameSystems.Modding
             // Steam Workshop mods
             foreach (var workshopModDir in steamWorkshopModDirectories)
             {
-                Debug.Log($"Found Steam Workshop mod directory: {workshopModDir}");
                 if (TryResolveMod(workshopModDir, selectedGuids, true, out var bundleSearchPath, out var modManifest))
                 {
                     modsToLoad.Add((bundleSearchPath, modManifest));
                 }
             }
+
+            Debug.Log($"[Mods] {modDirectories.Count} local and {steamWorkshopModDirectories.Count} Workshop mod folders; " +
+                      $"loading the {modsToLoad.Count} selected" +
+                      (modsToLoad.Count > 0 ? ": " + string.Join(", ", modsToLoad.Select(mod => mod.Manifest?.name)) : "") +
+                      $" ({_unselectedMods} not selected).");
 
             // Only the selected packs take any time, so they share the mods' stretch of the bar between them.
             for (var i = 0; i < modsToLoad.Count; i++)
@@ -199,6 +221,41 @@ namespace GameSystems.Modding
         private bool TryResolveMod(string modDirectory, ISet<string> selectedModpackGuids, bool isWorkshopMod,
             out string bundleSearchPath, out ModpackManifest modManifest)
         {
+            if (!TryReadManifest(modDirectory, isWorkshopMod, out bundleSearchPath, out modManifest))
+            {
+                // No manifest at all, rather than one that could not be read.
+                if (bundleSearchPath == null)
+                {
+                    _skippedMods.Add(Path.GetFileName(modDirectory));
+                }
+
+                return false;
+            }
+
+            var modpackGuid = modManifest?.modpack?.metadataGuid;
+            if (string.IsNullOrWhiteSpace(modpackGuid) || !selectedModpackGuids.Contains(modpackGuid))
+            {
+                _unselectedMods++;
+                return false;
+            }
+
+            var gameId = modManifest.gameId;
+            if (!string.IsNullOrWhiteSpace(gameId) && SelectedGameManager.Instance?.GameOptions != null &&
+                !SelectedGameManager.Instance.GameOptions.Any(option => option != null && option.name == gameId))
+            {
+                Debug.LogWarning($"Mod '{modManifest.name}' targets game '{gameId}', which is not loaded.");
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Reads a mod folder's manifest. False with a null folder when the folder has no manifest, and with
+        /// the folder set when the manifest could not be read.
+        /// </summary>
+        private static bool TryReadManifest(string modDirectory, bool isWorkshopMod, out string bundleSearchPath,
+            out ModpackManifest modManifest)
+        {
             modManifest = null;
             string manifestPath;
 
@@ -223,7 +280,7 @@ namespace GameSystems.Modding
 
             if (!File.Exists(manifestPath))
             {
-                _skippedMods.Add(Path.GetFileName(modDirectory));
+                bundleSearchPath = null;
                 return false;
             }
 
@@ -238,21 +295,7 @@ namespace GameSystems.Modding
                 return false;
             }
 
-            var modpackGuid = modManifest?.modpack?.metadataGuid;
-            if (string.IsNullOrWhiteSpace(modpackGuid) || !selectedModpackGuids.Contains(modpackGuid))
-            {
-                Debug.Log($"Skipping unselected mod '{modManifest?.name ?? modDirectory}'.");
-                return false;
-            }
-
-            var gameId = modManifest.gameId;
-            if (!string.IsNullOrWhiteSpace(gameId) && SelectedGameManager.Instance?.GameOptions != null &&
-                !SelectedGameManager.Instance.GameOptions.Any(option => option != null && option.name == gameId))
-            {
-                Debug.LogWarning($"Mod '{modManifest.name}' targets game '{gameId}', which is not loaded.");
-            }
-
-            return true;
+            return modManifest != null;
         }
 
         private IEnumerator LoadModBundle(string modDirectory, ModpackManifest modManifest, float progressStart,
@@ -262,7 +305,9 @@ namespace GameSystems.Modding
             var assetsStart = Mathf.Lerp(progressStart, progressEnd, 0.2f);
 
             // Which robot is loading cannot be told from the assets finishing, so the count follows the bar.
-            var robotCount = ModBundles.RememberedRobotCount(modManifest.modpack?.metadataGuid);
+            var robotCount = modManifest.robots is { Length: > 0 } listed
+                ? listed.Sum(robot => 1 + (robot.variantNames?.Length ?? 0))
+                : ModBundles.RememberedRobotCount(modManifest.modpack?.metadataGuid);
             string ProgressMessage(float assetProgress)
             {
                 if (robotCount == 0)
@@ -288,21 +333,10 @@ namespace GameSystems.Modding
             var ownsBundle = openBundle == null;
             if (ownsBundle)
             {
-                var request = AssetBundle.LoadFromFileAsync(bundlePath);
-                if (request == null)
-                {
-                    Debug.LogError($"Failed to load AssetBundle at path: {bundlePath}");
-                    ReportProgress(progressEnd, $"Failed to load mod '{modManifest.name}'.");
-                    yield break;
-                }
-
-                while (!request.isDone)
-                {
-                    ReportProgress(Mathf.Lerp(progressStart, assetsStart, request.progress), ProgressMessage(0f));
-                    yield return null;
-                }
-
-                openBundle = request.assetBundle;
+                MakeRoom(incomingMods: 1);
+                yield return ModBundles.OpenAsync(bundlePath,
+                    progress => ReportProgress(Mathf.Lerp(progressStart, assetsStart, progress), ProgressMessage(0f)),
+                    bundle => openBundle = bundle);
             }
 
             if (openBundle == null)
@@ -333,8 +367,7 @@ namespace GameSystems.Modding
                 yield break;
             }
             
-            var modpackMetadata = modpacks
-                .FirstOrDefault(m => m.ModpackName == modManifest.name);
+            var modpackMetadata = ModpackResolver.Resolve(modManifest, modpacks);
 
             // A second Workshop item holding the same mod (a test upload beside the real one) shares its bundle
             // name, so it resolves to the copy already open. That one is already in the list.
@@ -352,7 +385,7 @@ namespace GameSystems.Modding
                 }
 
                 loadedMod.ModpackSO = modpackMetadata;
-                LoadedMods.Add(loadedMod);
+                TrackLoadedMod(loadedMod);
                 ModBundles.RememberRobotCount(modpackMetadata);
                 Debug.Log($"Successfully loaded mod '{modManifest.name}' with modpack '{modpackMetadata.ModpackName}'.");
                 ReportProgress(progressEnd, $"Loaded mod '{modManifest.name}'.");
@@ -362,6 +395,184 @@ namespace GameSystems.Modding
                 Debug.LogWarning($"Modpack metadata '{modManifest.name}' not found in mod '{modManifest.name}'");
                 ReportProgress(progressEnd, $"Skipped mod '{modManifest.name}': metadata not found.");
             }
+        }
+
+        /// <summary>
+        /// Adds a successfully loaded mod to those resident, then makes room (see <see cref="MakeRoom"/>).
+        /// Base-game packs are not added here and therefore do not consume a slot.
+        /// </summary>
+        public LoadedMod TrackLoadedMod(string directory, ModpackManifest manifest, BaseModpackSO modpack,
+            AssetBundle bundle, Assembly assembly = null)
+        {
+            if (modpack == null)
+            {
+                return null;
+            }
+
+            var existing = LoadedMods.FirstOrDefault(mod =>
+                mod != null && mod.ModpackSO == modpack);
+            if (existing != null)
+            {
+                existing.Directory = directory;
+                existing.ModManifest = manifest;
+                existing.LoadedBundle = existing.LoadedBundle ?? bundle;
+                existing.ModAssembly = existing.ModAssembly ?? assembly;
+                return existing;
+            }
+
+            var loadedMod = new LoadedMod
+            {
+                Directory = directory,
+                ModManifest = manifest,
+                ModpackSO = modpack,
+                LoadedBundle = bundle,
+                ModAssembly = assembly
+            };
+            TrackLoadedMod(loadedMod);
+            return loadedMod;
+        }
+
+        private void TrackLoadedMod(LoadedMod loadedMod)
+        {
+            if (loadedMod == null || loadedMod.ModpackSO == null)
+            {
+                return;
+            }
+
+            if (!LoadedMods.Contains(loadedMod))
+            {
+                var existing = LoadedMods.FirstOrDefault(mod =>
+                    mod != null && mod.ModpackSO == loadedMod.ModpackSO);
+                if (existing != null)
+                {
+                    return;
+                }
+
+                LoadedMods.Add(loadedMod);
+                ModBundles.RememberRobots(loadedMod.ModpackSO, loadedMod.LoadedBundle);
+            }
+
+            MakeRoom(loadedMod);
+        }
+
+        /// <summary>
+        /// Keeps a modpack loaded whatever else is, for one needed beyond the local players' choices - another
+        /// player's, in an online match. Undo with <see cref="AllowUnload"/>.
+        /// </summary>
+        public void KeepLoaded(string modpackGuid)
+        {
+            if (!string.IsNullOrWhiteSpace(modpackGuid))
+            {
+                _keptModpacks.Add(modpackGuid);
+            }
+        }
+
+        public void AllowUnload(string modpackGuid) => _keptModpacks.Remove(modpackGuid ?? "");
+
+        /// <summary>
+        /// Unloads mods until no more than <see cref="MaxLoadedMods"/> (counting <paramref name="incomingMods"/>
+        /// about to load) and <see cref="MaxLoadedRobots"/> are loaded and, when free memory is under
+        /// <see cref="MinFreeMemoryBytes"/>, until about that much has been given back - or until nothing else
+        /// can go. Never a base game pack (they are not in <see cref="LoadedMods"/>), one a player has chosen
+        /// or <see cref="KeepLoaded"/> holds, one a loaded favourites pack takes robots from, or
+        /// <paramref name="keep"/>. Mods for other games go first, then the smallest, as those reload fastest.
+        /// </summary>
+        public void MakeRoom(LoadedMod keep = null, int incomingMods = 0)
+        {
+            var memoryShort = SystemResources.TryGetAvailableMemoryBytes(out var free) ? MinFreeMemoryBytes - free : 0;
+            foreach (var mod in UnloadCandidates(keep).ToList())
+            {
+                var overCaps = LoadedMods.Count + incomingMods > MaxLoadedMods ||
+                               LoadedMods.Sum(loaded => loaded.ModpackSO?.Robots?.Count ?? 0) > MaxLoadedRobots;
+                if (!overCaps && memoryShort <= 0)
+                {
+                    return;
+                }
+
+                // Its file size understates what it holds in memory, so this errs towards unloading another.
+                memoryShort -= BundleSize(mod);
+                UnloadMod(mod, RobotLoader.Instance);
+            }
+        }
+
+        private IEnumerable<LoadedMod> UnloadCandidates(LoadedMod keep)
+        {
+            var inUse = new HashSet<string>(_keptModpacks, StringComparer.OrdinalIgnoreCase);
+            var players = MatchManager.Instance?.MatchSettings?.playerSettings;
+            if (players != null)
+            {
+                foreach (var player in players)
+                {
+                    if (!string.IsNullOrWhiteSpace(player?.modpackGuid))
+                    {
+                        inUse.Add(player.modpackGuid);
+                    }
+                }
+            }
+
+            var activeGame = SelectedGameManager.Instance != null ? SelectedGameManager.Instance.SelectedGame : null;
+            return LoadedMods
+                .Where(mod => mod != null && mod != keep && mod.ModpackSO != null &&
+                              !inUse.Contains(mod.ModpackSO.GetGuid()) && !FeedsFavorites(mod))
+                .OrderBy(mod => mod.ModpackSO.GameOption == activeGame ? 1 : 0)
+                .ThenBy(mod => BundleSize(mod) is > 0 and var size ? size : long.MaxValue);
+        }
+
+        /// <summary>Whether a loaded favourites pack holds robots from this mod's bundle, which unloading would destroy.</summary>
+        private static bool FeedsFavorites(LoadedMod mod)
+        {
+            var robots = mod.ModpackSO.Robots;
+            var loader = RobotLoader.Instance;
+            return robots != null && loader != null && loader.LoadedModpacks.OfType<FavoritesModpackSO>()
+                .Any(pack => pack != null && pack.Robots != null && pack.Robots.Any(robots.Contains));
+        }
+
+        private static long BundleSize(LoadedMod mod)
+        {
+            try
+            {
+                var bundle = new FileInfo(Path.Combine(mod.Directory ?? "", mod.ModManifest?.id ?? ""));
+                return bundle.Exists ? bundle.Length : 0;
+            }
+            catch (Exception exception) when (exception is IOException or ArgumentException or UnauthorizedAccessException)
+            {
+                return 0;
+            }
+        }
+
+        /// <summary>
+        /// Fully releases one loaded mod: unregisters it, releases retained bundles, and unloads all
+        /// loaded bundle assets. Assembly unloading is intentionally not performed here.
+        /// </summary>
+        public void UnloadMod(LoadedMod loadedMod, RobotLoader robotLoader)
+        {
+            if (loadedMod == null || !LoadedMods.Remove(loadedMod))
+            {
+                return;
+            }
+
+            if (loadedMod.ModpackSO != null)
+            {
+                (robotLoader ?? RobotLoader.Instance)?.UnregisterModpack(loadedMod.ModpackSO);
+            }
+
+            var bundle = loadedMod.LoadedBundle;
+            if (bundle != null)
+            {
+                if (robotLoader != null)
+                {
+                    robotLoader.ReleaseModBundle(bundle);
+                }
+                else
+                {
+                    bundle.Unload(true);
+                }
+            }
+
+            loadedMod.LoadedBundle = null;
+            loadedMod.ModAssembly = null;
+            ModUnloading?.Invoke(loadedMod);
+            Debug.Log($"Unloaded mod '{loadedMod.ModManifest?.name ?? loadedMod.ModpackSO?.ModpackName}' to make room.");
         }
 
         /// <summary>
@@ -435,12 +646,57 @@ namespace GameSystems.Modding
 
                 if (loadedMod.LoadedBundle != null)
                 {
-                    loadedMod.LoadedBundle.Unload(false);
+                    if (robotLoader != null)
+                    {
+                        robotLoader.ReleaseModBundle(loadedMod.LoadedBundle);
+                    }
+                    else
+                    {
+                        loadedMod.LoadedBundle.Unload(true);
+                    }
                     loadedMod.LoadedBundle = null;
                 }
 
                 LoadedMods.RemoveAt(i);
             }
+
+            ModCache.ForgetCopiesUnder(installFolder);
+        }
+
+        /// <summary>
+        /// The folder holding the bundle of the installed mod with this modpack guid, and its manifest. Reads the
+        /// manifests of every installed mod, which is quick next to loading any of them.
+        /// </summary>
+        public bool TryFindInstalledMod(string modpackGuid, out string bundleFolder, out ModpackManifest manifest)
+        {
+            bundleFolder = null;
+            manifest = null;
+            if (string.IsNullOrWhiteSpace(modpackGuid))
+            {
+                return false;
+            }
+
+            var localMods = Directory.Exists(ModsPath) ? Directory.GetDirectories(ModsPath) : Array.Empty<string>();
+            var workshopMods = Directory.Exists(SteamWorkshopModsPath)
+                ? OrderNewestFirst(Directory.GetDirectories(SteamWorkshopModsPath))
+                : new List<string>();
+            foreach (var (folder, isWorkshopMod) in localMods.Select(folder => (folder, false))
+                         .Concat(workshopMods.Select(folder => (folder, true))))
+            {
+                if (TryReadManifest(folder, isWorkshopMod, out bundleFolder, out manifest) &&
+                    string.Equals(manifest?.modpack?.metadataGuid, modpackGuid, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>Loads a mod's assembly, if it has one, before anything is read from its bundle.</summary>
+        public Assembly LoadModAssembly(string modDirectory, ModpackManifest modManifest)
+        {
+            return string.IsNullOrEmpty(modManifest?.modDll) ? null : TryLoadAssembly(modDirectory, modManifest);
         }
 
         private Assembly TryLoadAssembly(string modDirectory, ModpackManifest modManifest)
@@ -491,9 +747,7 @@ namespace GameSystems.Modding
                 return null;
             }
             
-            var result = SteamApps.AppInstallDir(SteamClient.AppId);
-            Debug.Log($"SteamApps.AppInstallDir returned: {result}");
-            return result;
+            return SteamApps.AppInstallDir(SteamClient.AppId);
         }
     }
 

@@ -1,4 +1,6 @@
 ﻿using MoSimCore.BaseClasses;
+using GameSystems.Settings;
+using MoSimLib;
 using Unity.Cinemachine;
 using UnityEngine;
 
@@ -57,6 +59,14 @@ namespace GameSystems.Cameras
         private Vector3 _restLocalPosition;
         private bool _restCaptured;
 
+        /// <summary>
+        /// Where the scene put the driver, which a remembered spot is measured from, and the key that spot is
+        /// kept under. The driver is placed once per scene, so a reset leaves them standing where they were.
+        /// </summary>
+        private Vector3 _home;
+        private string _spotKey;
+        private bool _walked;
+
         public Vector2 TranslationValue { get; set; }
         private Vector3 _startingDirection;
         private Vector3 _startingRotation;
@@ -111,8 +121,8 @@ namespace GameSystems.Cameras
             var half = Vector3.Scale(body.size, transform.lossyScale) * 0.5f;
             var centre = transform.TransformPoint(body.center);
 
-            if (!Physics.BoxCast(centre, half, transform.forward, out var blocked, transform.rotation,
-                    WallSearchMetres, Physics.AllLayers, QueryTriggerInteraction.Ignore))
+            if (!PhysicsCast.Box(Physics.defaultPhysicsScene, centre, half, transform.rotation, transform.forward,
+                    WallSearchMetres, Physics.AllLayers, QueryTriggerInteraction.Ignore, out var blocked))
             {
                 return;
             }
@@ -126,6 +136,83 @@ namespace GameSystems.Cameras
             transform.position += transform.forward * step;
             StopRigidbodyDrift();
 
+        }
+
+        /// <summary>
+        /// Puts the driver where they stood when they last left this station in this game, or walks them up
+        /// to the window if they never moved or something now blocks the way there. Only the first call in a
+        /// scene does anything.
+        /// </summary>
+        public void PlaceDriver(string spotKey)
+        {
+            if (_spotKey != null)
+            {
+                return;
+            }
+
+            _spotKey = spotKey;
+            _home = transform.position;
+
+            var matchManager = MatchManager.Instance;
+            if (matchManager == null || !matchManager.TryGetDriverStationSpot(spotKey, out var spot) || !TryWalkTo(spot))
+            {
+                StandAtTheWindow();
+            }
+        }
+
+        /// <summary>How far the driver is from where the scene put them, along the station and toward the field.</summary>
+        private Vector2 Spot
+        {
+            get
+            {
+                var moved = transform.position - _home;
+                return new Vector2(Vector3.Dot(moved, transform.right), Vector3.Dot(moved, transform.forward));
+            }
+        }
+
+        /// <summary>Moves the driver straight to a spot, if their own shape can get there without hitting anything.</summary>
+        private bool TryWalkTo(Vector2 spot)
+        {
+            if (!TryGetComponent(out BoxCollider body))
+            {
+                return false;
+            }
+
+            var travel = transform.right * spot.x + transform.forward * spot.y;
+            var distance = travel.magnitude;
+            if (distance > 0.001f)
+            {
+                var half = Vector3.Scale(body.size, transform.lossyScale) * 0.5f;
+                var centre = transform.TransformPoint(body.center);
+                if (PhysicsCast.Box(Physics.defaultPhysicsScene, centre, half, transform.rotation, travel / distance,
+                        distance, Physics.AllLayers, QueryTriggerInteraction.Ignore, out _))
+                {
+                    return false;
+                }
+            }
+
+            transform.position = _home + travel;
+            if (EnsureRigidbodyConfigured())
+            {
+                _rb.position = transform.position;
+            }
+
+            StopRigidbodyDrift();
+            return true;
+        }
+
+        private void OnDestroy()
+        {
+            if (!_walked || _spotKey == null)
+            {
+                return;
+            }
+
+            var matchManager = MatchManager.Instance;
+            if (matchManager != null)
+            {
+                matchManager.RememberDriverStationSpot(_spotKey, Spot);
+            }
         }
 
         /// <summary>
@@ -188,8 +275,8 @@ namespace GameSystems.Cameras
 
             // The wall in front of the driver is whatever they cannot walk through, so it is found by
             // looking rather than configured: the stations are named differently in each game.
-            if (!Physics.Raycast(rest, transform.forward, out var wall, WallSearchMetres,
-                    Physics.AllLayers, QueryTriggerInteraction.Ignore))
+            if (!PhysicsCast.Ray(Physics.defaultPhysicsScene, rest, transform.forward, WallSearchMetres,
+                    Physics.AllLayers, QueryTriggerInteraction.Ignore, out var wall))
             {
                 return 0f;
             }
@@ -258,6 +345,7 @@ namespace GameSystems.Cameras
             }
 
             var moveDirection = _startingDirection * TranslationValue.y + _startingRotation * TranslationValue.x;
+            _walked = true;
 
             if (_rb is not null)
             {

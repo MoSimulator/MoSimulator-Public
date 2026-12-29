@@ -6,6 +6,7 @@ using MoSimCore.BaseClasses.GameManagement;
 using MoSimCore.Enums;
 using MoSimCore.Interfaces;
 using RobotFramework.Controllers.Drivetrain;
+using MoSimLib;
 using UnityEngine;
 
 // G420
@@ -138,7 +139,7 @@ public class TowerProtection : MonoBehaviour, IScorer
             }
 
             var bounds = towerCollider.bounds;
-            foreach (var hit in Physics.OverlapBox(bounds.center, bounds.extents, Quaternion.identity, robotMask))
+            foreach (var hit in PhysicsOverlap.Box(bounds.center, bounds.extents, Quaternion.identity, robotMask))
             {
                 var robot = hit.GetComponentInParent<RebuiltRobotBase>();
                 if (robot != null && robot.Alliance == Alliance)

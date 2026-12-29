@@ -87,8 +87,7 @@ namespace MoSimCore.GameSelection
             var activeSceneName = SceneManager.GetActiveScene().name;
             foreach (var gameOption in GameOptions)
             {
-                if (gameOption.GameScene.Name == activeSceneName ||
-                    gameOption.MainMenuScene.Name == activeSceneName)
+                if (gameOption.GameScene.Name == activeSceneName)
                 {
                     SelectedGame = gameOption;
                 }

@@ -13,7 +13,7 @@ MonoBehaviour:
   m_Name: RatchetRockers
   m_EditorClassIdentifier: 
   teamNumber: 1706
-  teamName: RachetRockers
+  teamName: RatchetRockers
   robotImage: {fileID: 21300000, guid: e45eccd5e1dd7394ca06670690f03caf, type: 3}
   mainRobot:
     displayName: 

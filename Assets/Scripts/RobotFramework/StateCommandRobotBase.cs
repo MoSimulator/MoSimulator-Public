@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using MoSimLib;
+using RobotFramework.GamePieceSystem;
 
 namespace RobotFramework
 {
@@ -11,6 +12,20 @@ namespace RobotFramework
         protected readonly Dictionary<Type, IRobotState> States = new();
         protected IRobotState? CurrentState;
         protected Type? LastState;
+
+        private readonly Dictionary<string, Dictionary<string, GamePieceState>> animationPoints =
+            new(StringComparer.OrdinalIgnoreCase);
+
+        internal void SetAnimationPoints(string path, Dictionary<string, GamePieceState>? points)
+        {
+            if (points == null || points.Count == 0) animationPoints.Remove(path);
+            else animationPoints[path] = points;
+        }
+
+        /// <summary>Resolves a Scene-authored point by its stable ID after its controller loads the graph.</summary>
+        protected GamePieceState? GetAnimationPoint(string path, string pointId) =>
+            animationPoints.TryGetValue(path, out var points) && points.TryGetValue(pointId, out var point)
+                ? point : null;
     
         protected override void Start()
         {

@@ -5,6 +5,7 @@ using MoSimCore.BaseClasses;
 using MoSimCore.BaseClasses.GameManagement;
 using MoSimCore.Enums;
 using MoSimCore.Interfaces;
+using MoSimLib;
 using UnityEngine;
 using RobotFramework;
 
@@ -160,7 +161,7 @@ namespace Games.Reefscape.Scoring.Scorers
 
             // 3. Use the custom extents and the robot's rotation (so the box rotates with the robot)
             // Passing a LayerMask here significantly improves performance for large overlap areas.
-            Collider[] results = Physics.OverlapBox(center, customExtents, robotRigidBody.rotation, coralLayerMask);
+            Collider[] results = PhysicsOverlap.Box(center, customExtents, robotRigidBody.rotation, coralLayerMask);
 
             controlledCoral.Clear();
 
@@ -192,7 +193,7 @@ namespace Games.Reefscape.Scoring.Scorers
 
             // 3. Use the custom extents and the robot's rotation (so the box rotates with the robot)
             // Passing a LayerMask here significantly improves performance for large overlap areas.
-            Collider[] results = Physics.OverlapBox(center, customExtents, robotRigidBody.rotation, algaeLayerMask);
+            Collider[] results = PhysicsOverlap.Box(center, customExtents, robotRigidBody.rotation, algaeLayerMask);
 
             controlledAlgae.Clear();
 
